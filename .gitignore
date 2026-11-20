@@ -1,18 +1,62 @@
-# 数据与模型权重（体积过大，GitHub 单文件限制 100MB，不纳入版本控制）
+# ============================================================
+# 只推代码与文档；数据集、训练权重、可视化结果全部留在本地
+# GitHub 单文件上限 100MB，本仓库 dataset/ 下单个 npy 已超过 1GB
+# ============================================================
+
+# 数据集
 dataset/
+
+# 训练权重与模型产物
 outputs_single_v/
+*.pth
 
-# 对比基线目录：只推代码，不推训练权重（.pth）
-compare_baselines/*.pth
-compare_baselines/**/*.pth
+# 对比实验产出：结果 npy / 训练权重都太大，只推 compare/ 下的 .py
+compare/outputs/
+compare/outputs_*/
+compare_baselines/
+compare_baselines_pred/
 
-# 论文素材与本地中间产物（与模型代码无关）
+# 可视化结果：出图数据、渲染图、画布
+vis/data/
+vis/out/
+vis_outputs/
+*.png
+*.svg
+*.pdf
+
+# 大二进制兜底：不管出现在哪个子目录都排除
+*.npy
+*.npz
+*.nc
+*.zip
+*.log
+
+# 临时数据快照 / 导入暂存 / 文件备份
+vis/data_old_*/
+vis/_incoming_*/
+*.bak*
+*.bak_*
+
+# 论文素材与文档处理中间产物
 _paper_crops/
 docx/
 docx_work/
+
+# 服务器同步副本（旧版快照，勿入库，一律以项目根文件为准）
+server_sync/
+
+# 文档（只传代码，说明/论文/草稿/清单都不入库）
+*.md
+*.tex
+*.txt
+*.rst
+
+# 实验结果表（论文用，本地保留）
+*.csv
 
 # IDE 与缓存
 .idea/
 __pycache__/
 *.pyc
 .pytest_cache/
+.memsearch/

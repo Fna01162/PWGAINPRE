@@ -2,12 +2,17 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from untils.circular_pad import use_topology
+
 
 class CircularWConv2d(nn.Module):
     """
     [Fix M4]: 方位向 (W 维度, 0-360度) 周期填充的 2D 卷积。
     雷达 PPI 数据在方位角是首尾相接的闭环，使用循环填充(circular)可以消除物理上的断层硬边界。
     距离库 (H 维度) 没有这种周期性，因此依然使用普通的常数零填充(constant)。
+
+    消融：`untils.circular_pad.set_circular_padding(False)` 时 W 维也退化为零填充，
+    与生成器/Refiner 共用同一个全局开关。
     """
 
     def __init__(self, in_channels, out_channels, kernel_size, stride=1, dilation=1, groups=1, bias=True):
@@ -29,9 +34,12 @@ class CircularWConv2d(nn.Module):
         # x shape: [B, C, H, W]
         # F.pad 参数顺序: (W_left, W_right, H_top, H_bottom)
 
-        # 1. 对 W 维 (方位向左右) 进行 circular 填充 (0度与360度接壤)
+        # 1. 对 W 维 (方位向左右) 进行填充：默认 circular (0度与360度接壤)，消融时改零填充
         if self.pad_w > 0:
-            x = F.pad(x, (self.pad_w, self.pad_w, 0, 0), mode='circular')
+            if use_topology():
+                x = F.pad(x, (self.pad_w, self.pad_w, 0, 0), mode='circular')
+            else:
+                x = F.pad(x, (self.pad_w, self.pad_w, 0, 0), mode='constant', value=0.0)
 
         # 2. 对 H 维 (距离库上下) 进行 zero 填充 (雷达中心与最远探测距离为截断区域)
         if self.pad_h > 0:

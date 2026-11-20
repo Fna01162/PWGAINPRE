@@ -15,7 +15,9 @@ import numpy as np
 
 from untils.data import make_obs_rel, Normalizer
 from . import cfg
-from .masks import window_sector, window_seed, window_structural
+from .masks import (
+    window_sector, window_seed, window_structural, window_train_structural,
+)
 
 _NORM = None
 
@@ -37,7 +39,7 @@ def get_normalizer():
     if _NORM is None:
         arr = np.load(cfg.TRAIN_NPY).astype(np.float32)
         obs, _ = make_obs_rel(arr, cfg.PHYS_CHANNELS)
-        _NORM = Normalizer("minmax", [0.5, 99.5], cfg.PHYS_CHANNELS).fit(
+        _NORM = Normalizer("minmax", 99.5, cfg.PHYS_CHANNELS).fit(
             arr, obs)
     return _NORM
 
@@ -86,12 +88,23 @@ def build_windows(split, rate, limit=None):
     if limit is not None:
         n = min(n, int(limit))
 
+    # [25d/多步] 剔除"历史帧含 NaN（切分隔离带）"的窗口，与主 SlidingWindowDataset 一致。
+    # pred_steps 很大时窗口更长，跨过 15 帧 NaN 隔离带的概率显著上升，不能把全 0 假帧当连续序列。
+    frame_nan = ~np.isfinite(phys).all(axis=(1, 2, 3))  # [T] bool，含 NaN=True
+    if frame_nan.any():
+        k = cfg.INPUT_STEPS
+        cum = np.concatenate([[0], np.cumsum(frame_nan.astype(np.int64))])
+        hist_nan = cum[k:] - cum[:-k]
+        win_idx = np.where(hist_nan[:n] == 0)[0]
+    else:
+        win_idx = np.arange(n)
+
     wins = []
-    for i in range(n):
+    for i in win_idx:
         b = i + cfg.INPUT_STEPS
         clean = xn[i:b].copy()
         if cfg.MASK_TYPE == "structural":
-            art = window_structural(
+            art = window_train_structural(
                 valid[i:b], rate, window_seed(split, rate, i),
                 cfg.TARGET_FRAME)
         else:

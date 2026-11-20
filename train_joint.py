@@ -13,12 +13,17 @@ matplotlib.use('Agg')  # 非交互式后端
 import matplotlib.pyplot as plt
 
 from config import Config
-from untils.data import SlidingWindowDataset, Normalizer, build_generator_inputs, make_obs_rel
+from untils.data import SlidingWindowDataset, Normalizer, build_generator_inputs, make_obs_rel, PAD_LEFT, BAD_RAYS
 from model import UNetGenerator, PatchGANDiscriminator
 from predictor import WindFieldPredictor
-from untils.losses import masked_prediction_loss, reconstruction_loss, generator_adv_loss, discriminator_loss, tv_loss
+from untils.losses import masked_prediction_loss, reconstruction_loss, generator_adv_loss, discriminator_loss, tv_loss, generate_hint
 from untils.data import generate_pure_structural_missing_mask, _continuous_ray_mask, _calibrate_missing
+from untils.data import generate_v2d_structural_missing_mask
 from untils.refiner import ResidualRefiner, apply_refiner
+from untils.pred_input import (select_pred_v_series, resolve_mode,
+                               isolate_output_dir)
+from untils.joint_wavelet import (resolve_wave, isolate_output_dir as isolate_wave_dir,
+                                  target_wavelet_loss)
 from test_joint import evaluate_on_test, azimuth_linear_interpolation
 from train import make_training_cue, build_contextual_fusion
 
@@ -68,7 +73,10 @@ def load_refiner_from_checkpoint(ckpt_path, cfg, device):
 
     from untils.wavelet import wavelet_feature_channels as _wfc
     in_ch = int(enc1.shape[1])
-    expected = cfg.phys_channels + 5 + _wfc(wl)
+    if getattr(cfg, 'use_wavelet', True):
+        expected = cfg.phys_channels + 5 + _wfc(wl)
+    else:
+        expected = cfg.phys_channels + 5
     if in_ch != expected:
         print(f"⚠️  Refiner from {ckpt_path}: in_channels={in_ch} != expected {expected}, Refiner skipped")
         return None, phys, wl
@@ -155,6 +163,16 @@ def train_joint(chain_mode=None):
     set_seed(cfg.random_seed)
     device = cfg.device
 
+    # [口径] 预测器输入组装方式：recon（G 整窗重建，原行为）/ fill（只填孔）
+    # 落进 cfg.__dict__ 后会随 checkpoint 一起保存，推理端据此恢复，保证可复现。
+    cfg.pred_input_mode = resolve_mode(cfg)
+    isolate_output_dir(cfg)
+
+    # [高频] 联合阶段的小波损失：默认 0 = 关闭，不改变任何已有训练行为。
+    # 预训练有小波项（train.py:140），联合阶段原来没有，导致 W-HFF/PSD/差分 RMS 不涨。
+    cfg.joint_wavelet_weight, cfg.joint_wavelet_hf_only = resolve_wave(cfg)
+    isolate_wave_dir(cfg)
+
     # ==================== 链路配置 (A3: 四链路开关) ====================
     chain_mode = cfg.chain_mode
     # 支持的链路模式（见 Config.CHAIN_MODES）:
@@ -178,6 +196,11 @@ def train_joint(chain_mode=None):
     print(f"  Learning Rate: {cfg.lr}")
     print(f"  Input Steps: {cfg.input_steps}, Pred Steps: {cfg.pred_steps}")
     print(f"  Lambda Pred: {cfg.lambda_pred}, Recon Weight: {cfg.recon_weight}")
+    print(f"  Pred Input Mode: {cfg.pred_input_mode}"
+          f" ({'G 整窗重建' if cfg.pred_input_mode == 'recon' else '只填孔、其余用观测'})")
+    print(f"  Joint Wavelet: weight={cfg.joint_wavelet_weight:g}"
+          f" ({'仅 LH/HL/HH 高频子带' if cfg.joint_wavelet_hf_only else '四子带等权'})"
+          f"{' [关闭]' if cfg.joint_wavelet_weight <= 0 else ''}")
     print(f"  Output Dir: {cfg.output_dir}")
     print(f"{'='*60}\n")
 
@@ -230,12 +253,14 @@ def train_joint(chain_mode=None):
     # 测试集评估已拆分到 test_joint.py（训练结束后请运行 python test_joint.py <链模式>）
 
     # 2. 网络初始化
-    G = UNetGenerator(cfg.phys_channels * 2, 1, cfg.base_filter, use_cue=True, use_nafblock=True,
-                      use_axial_w=True).to(device)
+    G = UNetGenerator(cfg.phys_channels * 2, 1, cfg.base_filter, use_cue=True,
+                      use_nafblock=getattr(cfg, 'use_nafblock', True),
+                      use_axial_w=getattr(cfg, 'use_axial_w', True)).to(device)
     # D 的输入是 cat(v, hint) -> 2通道，不是 phys_channels*2
     D = PatchGANDiscriminator(in_channels=2).to(device)
     # P 支持多步预测（actual_pred_steps已在前面定义）
-    P = WindFieldPredictor(input_channels=cfg.phys_channels + 2, hidden_channels=cfg.hidden_channels,
+    # [口径] predictor 只用风速通道 V（1 通道），不喂物理通道/掩码
+    P = WindFieldPredictor(input_channels=1, hidden_channels=cfg.hidden_channels,
                            num_layers=cfg.num_layers, kernel_size=3,
                            pred_steps=actual_pred_steps).to(device)
 
@@ -283,7 +308,10 @@ def train_joint(chain_mode=None):
 
                 # 计算当前配置期望的 in_channels
                 from untils.wavelet import wavelet_feature_channels as _wfc
-                current_wl = _wfc(refiner_n_wavelet_levels)
+                if getattr(cfg, 'use_wavelet', True):
+                    current_wl = _wfc(refiner_n_wavelet_levels)
+                else:
+                    current_wl = 0
                 expected_in_ch = cfg.phys_channels + 5 + current_wl
 
                 print(f"📊 Current config expects: in_channels={expected_in_ch}")
@@ -338,9 +366,28 @@ def train_joint(chain_mode=None):
         #   D链路：按配置新建随机 Refiner，参与联合训练
         if R is None:
             if freeze_G:
-                # 自动定位同任务 D 链路的 joint_best.pth（output_dir 以 "_C" 结尾）
-                d_ckpt_path = os.path.join(cfg.output_dir[:-2] + '_D', 'joint_best.pth') \
-                    if cfg.output_dir.endswith('_C') else None
+                # 自动定位同任务 D 链路的 joint_best.pth。
+                # 目录名形如 joint_pred_Tin10_Tout1_lp0.1_D[_vfill][_25d]；
+                # 按 cfg 字段重建兄弟目录，兼容 fill 隔离后缀，避免字符串切片切掉 "vfill"。
+                _tag = getattr(cfg, "dataset_tag", "")
+                _etag = getattr(cfg, "exp_tag", "")
+                _vfill = "_vfill" if getattr(cfg, "pred_input_mode", "") == "fill" else ""
+                _base = (f"joint_pred_Tin{cfg.input_steps}_Tout{cfg.pred_steps}"
+                         f"_lp{cfg.lambda_pred}_D")
+                if _tag:
+                    _base += f"_{_tag}"
+                if _etag:
+                    _base += f"_{_etag}"
+                # [FIX] D 链路的权重可能落在 _wv 隔离目录下（PWGAIN_JOINT_WAVE>0 时
+                # 训练端训练完会给目录追加 _wv{weight}[_hf]）。这里若只拼 _vfill，
+                # 就会去找 ..._D_25d_vfill/joint_best.pth——那里不存在，
+                # load_refiner_from_checkpoint 返回 None，C 链路静默退化成裸 GAIN 输出，
+                # 指标看起来正常但 Refiner 实际没参与，属于最难发现的那类错误。
+                from untils.joint_wavelet import wave_suffix
+                _wave = wave_suffix(cfg)
+                _d_dir = os.path.join(cfg.base_dir, "outputs_single_v",
+                                      _base + _vfill + _wave)
+                d_ckpt_path = os.path.join(_d_dir, "joint_best.pth")
                 user_src = getattr(cfg, 'refiner_pretrain_path', '')
                 src = user_src if user_src else d_ckpt_path
                 R, refiner_phys_channels, refiner_n_wavelet_levels = \
@@ -394,6 +441,27 @@ def train_joint(chain_mode=None):
 
     optim_P = torch.optim.Adam(P.parameters(), lr=cfg.lr, betas=cfg.betas)
 
+    # [RESUME] 可选断点续训：PWGAIN_RESUME=1 时从 joint_last.pth 恢复。
+    # 默认不开启，原有"从 gain_pretrain_path(G_best.pth) 重新开始"的行为一字不变。
+    start_epoch = 0
+    if os.environ.get("PWGAIN_RESUME", "").strip() == "1":
+        resume_path = os.path.join(cfg.output_dir, 'joint_last.pth')
+        if os.path.exists(resume_path):
+            _ck = torch.load(resume_path, map_location=device, weights_only=False)
+            G.load_state_dict(_ck['model'])
+            if D is not None and _ck.get('discriminator') is not None:
+                D.load_state_dict(_ck['discriminator'])
+            P.load_state_dict(_ck['predictor'])
+            if R is not None and _ck.get('refiner') is not None:
+                R.load_state_dict(_ck['refiner'])
+            if _ck.get('normalizer') is not None:
+                norm = _ck['normalizer']
+            start_epoch = int(_ck.get('epoch', -1)) + 1
+            print(f"🔁 Resume from {resume_path}: 已完成 {start_epoch} 个 epoch，"
+                  f"从第 {start_epoch + 1} 个继续")
+        else:
+            print(f"ℹ️  PWGAIN_RESUME=1 但未找到 {resume_path}，按从头训练处理")
+
     # 学习率衰减：只对 G（含 R）和 P，D 不衰减（避免对抗失衡）
     def _make_scheduler(optim):
         return torch.optim.lr_scheduler.ReduceLROnPlateau(
@@ -405,19 +473,24 @@ def train_joint(chain_mode=None):
 
     # 5. 初始化训练日志
     history_path = os.path.join(cfg.output_dir, 'training_history.csv')
-    csv_file = open(history_path, 'w', newline='')
-    fieldnames = ['epoch', 'pred_mae', 'val_mae', 'recon_loss', 'adv_loss', 'total_loss', 'learning_rate']
+    # [RESUME] 续训时用追加模式，避免把已完成 epoch 的历史冲掉；从头训练仍用 'w'
+    _resume_csv = (start_epoch > 0) and os.path.exists(history_path)
+    csv_file = open(history_path, 'a' if _resume_csv else 'w', newline='')
+    fieldnames = ['epoch', 'pred_mae', 'val_mae', 'val_completion', 'recon_loss', 'adv_loss', 'tv_loss', 'wave_loss', 'total_loss', 'learning_rate']
     writer = csv.DictWriter(csv_file, fieldnames=fieldnames)
-    writer.writeheader()
+    if not _resume_csv:
+        writer.writeheader()
 
-    best_val_mae = float('inf')
+    best_val_score = float('inf')
     patience_counter = 0  # 早停计数器
     val_mae = float('inf')  # 当前epoch的验证集MAE
+    val_completion = float('nan')  # 当前epoch的验证集补全MAE（归一化）
 
-    print(f"\n🚀 Starting Joint Training for {cfg.epochs} epochs...\n")
+    _resume_suffix = f"（从第 {start_epoch + 1} 个继续，共 {cfg.epochs} 个）" if start_epoch else ""
+    print(f"\n🚀 Starting Joint Training for {cfg.epochs} epochs{_resume_suffix}...\n")
 
-    # 6. 联合训练循环
-    for epoch in range(cfg.epochs):
+    # 6. 联合训练循环（续训时从 start_epoch 开始）
+    for epoch in range(start_epoch, cfg.epochs):
         if use_gan:
             G.train() if not freeze_G else G.eval()  # A3: C链路保持eval
         if optim_D is not None:
@@ -427,39 +500,51 @@ def train_joint(chain_mode=None):
         epoch_pred_loss = 0
         epoch_recon_loss = 0
         epoch_adv_loss = 0
+        epoch_tv_loss = 0
+        epoch_wave_loss = 0
         pbar = tqdm(train_loader, desc=f"Epoch {epoch + 1}/{cfg.epochs} [{chain_mode}]")
 
         for step, (hx, hm, hr, fx, fm, fr) in enumerate(pbar):
             hx, hm, hr = hx.to(device), hm.to(device), hr.to(device)
             fx, fm, fr = fx.to(device), fm.to(device), fr.to(device)
 
+            # [根治] 坏射线训练时也当缺失，与推理口径对齐。
+            # raw 坏射线列 obs=1 但 V=0.0 占位，G/P 被监督成输出 0；推理时
+            # export_data.py 把 hm/hx 坏射线列清零让 G 外推，分布不匹配 OOD。
+            for ray in BAD_RAYS:
+                j = int(ray) + PAD_LEFT
+                if 0 <= j < hx.shape[-1]:
+                    hx[:, 0, :, :, j] = 0.0
+                    hm[:, :, :, :, j] = 0.0
+                    hr[:, :, :, :, j] = 0.0
+                    fx[:, 0, :, :, j] = 0.0
+                    fm[:, :, :, :, j] = 0.0
+                    fr[:, :, :, :, j] = 0.0
+
             B, C, Tin, H, W = hx.shape
 
-            # ==================== [口径对齐 train.py] 结构楔 mask + 只遮 target 帧 + cue 填充 ====================
+            # ==================== [方案A] 结构楔 mask 打满全部 Tin 帧 + cue 填充 ====================
+            # 同一扇区沿时间持续（固定坏射线），每帧缺同一批射线；允许区域 = 窗口内
+            # 所有帧都有效的射线，保证每帧该位置都有真值。这样预测器输入的每个历史帧
+            # 都缺同一块，"补全→预测"的因果链才被真正检验（原实现只遮最后一帧，导致
+            # 10%/30%/50% 下游预测数字几乎不变）。
             valid_mask_h = (hm * hr)  # [B, C, Tin, H, W]
             target_t = Tin - 1
 
-            # 结构楔（train.py generate_pure_structural_missing_mask 同源），只作用于 target 帧
-            vrel_t = hr[:, 0:1, target_t]
-            vval_t = valid_mask_h[:, 0:1, target_t]
-            ve_t = vrel_t * vval_t
-            art_target, _rates = generate_pure_structural_missing_mask(
-                B, H, W, device, cfg.drop_prob, cfg=cfg, valid_mask=ve_t)
-            art_target = art_target * ve_t  # [B,1,H,W] target 帧遮挡
+            allowed_all = torch.all(valid_mask_h[:, 0:1] > 0.5, dim=2)  # [B,1,H,W]
+            art_frame, _rates = generate_v2d_structural_missing_mask(
+                B, H, W, device, cfg.drop_prob,
+                seed=cfg.random_seed + epoch * 100000 + step * B,
+                valid_mask=allowed_all)
+            art_frame = art_frame * allowed_all  # [B,1,H,W]
 
-            art_mask = torch.zeros(B, C, Tin, H, W, device=device)
-            art_mask[:, :, target_t:target_t + 1] = art_target.unsqueeze(1)
+            art_mask = art_frame.unsqueeze(2).expand(B, C, Tin, H, W)
 
-            # 只对 target 帧打人工缺失 + cue 填充（train.py build_contextual_fusion 口径）
+            # 所有帧打人工缺失 + cue 填充（非观测区 hx 本身已是 0，乘 given 等价且安全）
             m_t = valid_mask_h * (1 - art_mask)
             given_all = hm * (1 - art_mask)
-            xin = hx.clone()
-            xin[:, :, target_t:target_t + 1] = (
-                hx[:, :, target_t:target_t + 1]
-                * given_all[:, :, target_t:target_t + 1])
-            min_ = hm.clone()
-            min_[:, :, target_t:target_t + 1] = (
-                given_all[:, :, target_t:target_t + 1])
+            xin = hx * given_all
+            min_ = hm * (1 - art_mask)
             if train_G:
                 z = torch.randn_like(xin)
                 noise_scale = cfg.noise_scale
@@ -484,7 +569,7 @@ def train_joint(chain_mode=None):
                 with torch.set_grad_enabled(train_G):
                     v_completed = G(xb, em)  # [B, 1, Tin, H, W]
 
-                    # [口径对齐] Refiner 只 refine target 帧（其余帧无人工缺失）
+                    # [方案A] Refiner 逐帧 refine（每帧都有人工缺失，与单帧口径一致）
                     if R is not None:
                         # [向下兼容] 准备 Refiner 专用的 cfg（可能需要降维/调整小波层数）
                         needs_override = (refiner_phys_channels != cfg.phys_channels or
@@ -496,22 +581,21 @@ def train_joint(chain_mode=None):
                         else:
                             refiner_cfg = cfg
 
-                        v_t = v_completed[:, :, target_t, :, :]  # [B, 1, H, W]
-                        x_t = hx[:, :, target_t:target_t + 1, :, :]  # 5D 保持时间维
-                        if x_t.shape[1] > refiner_phys_channels:
-                            x_t = x_t[:, :refiner_phys_channels, :, :]
-                        given_t = hm[:, :, target_t, :, :]  # [B, 1, H, W]
-                        rel_t = hr[:, :, target_t, :, :]  # [B, 1, H, W]
-                        valid_t = valid_mask_h[:, :, target_t, :, :]  # [B, 1, H, W]
-
-                        with torch.set_grad_enabled(train_G):
-                            v_refined_t = apply_refiner(
-                                R, v_t, x_t, given_t, rel_t, valid_t,
-                                refiner_cfg, device)
-                        v_completed = torch.cat([
-                            v_completed[:, :, :target_t],
-                            v_refined_t.unsqueeze(2),
-                            v_completed[:, :, target_t + 1:]], dim=2)
+                        refined_frames = []
+                        for _t in range(Tin):
+                            v_t = v_completed[:, :, _t, :, :]  # [B,1,H,W]
+                            x_t = hx[:, :, _t:_t + 1, :, :]    # [B,C,1,H,W] 保持时间维
+                            if x_t.shape[1] > refiner_phys_channels:
+                                x_t = x_t[:, :refiner_phys_channels, :, :]
+                            given_t = hm[:, :, _t, :, :]
+                            rel_t = hr[:, :, _t, :, :]
+                            valid_t = valid_mask_h[:, :, _t, :, :]
+                            with torch.set_grad_enabled(train_G):
+                                v_refined_t = apply_refiner(
+                                    R, v_t, x_t, given_t, rel_t, valid_t,
+                                    refiner_cfg, device)
+                            refined_frames.append(v_refined_t.unsqueeze(2))
+                        v_completed = torch.cat(refined_frames, dim=2)
 
             # ==================== [P0-1+P0-2 FIX] 完整的联合训练（仅D链路）====================
             # 核心改进：
@@ -519,29 +603,30 @@ def train_joint(chain_mode=None):
             # 2. 合并成一次backward：total = recon + adv + tv + pred_mae，让pred_mae能反传到G
 
             if use_gan and train_G and optim_D is not None and optim_G is not None:
-                # ====== 第一步：更新判别器D（用detach后的G输出）======
+                # ====== 第一步：更新判别器D（GAIN hint 口径，所有帧逐帧展平）======
                 optim_D.zero_grad()
 
-                # [P0-1 FIX] 取最后一帧的V和hint，转为4D [B,1,H,W]
-                v_last_real = hx[:, 0:1, -1, :, :]        # [B, 1, H, W]
-                hint_last_real = valid_mask_h[:, 0:1, -1, :, :]  # [B, 1, H, W]
+                # [方案A] 每帧都有孔，把 [B,1,Tin,H,W] 展平成 [B*Tin,1,H,W] 逐帧做 GAIN 对抗
+                given_all_t = hm[:, 0:1] * (1.0 - art_mask[:, 0:1])   # [B,1,Tin,H,W]
+                v_true_all_t = hx[:, 0:1]                              # [B,1,Tin,H,W]
+                v_gain_all_t = v_completed[:, 0:1]                     # [B,1,Tin,H,W]
+                valid_all_t = valid_mask_h[:, 0:1]                     # [B,1,Tin,H,W]
+                Bn = B * Tin
+                given_f = given_all_t.reshape(Bn, 1, H, W)
+                v_true_f = v_true_all_t.reshape(Bn, 1, H, W)
+                v_gain_f = v_gain_all_t.reshape(Bn, 1, H, W)
+                valid_f = valid_all_t.reshape(Bn, 1, H, W)
+                # GAIN 混合样本：观测处用真值、挖孔处用补全值
+                v_hat_f = v_true_f * given_f + v_gain_f * (1.0 - given_f)
+                # GAIN hint（随机提示，缺失处固定 0.5）给 D 提供"孔在哪"的信息；
+                # 原实现把 valid_mask 当 hint、目标写成 (1-art)，D 拿不到孔位置，
+                # 训练信号 ill-posed，对抗梯度基本是噪声。
+                hint_f = generate_hint(given_f, getattr(cfg, 'hint_rate', 0.3))
 
-                # 真实数据过D
-                d_real = D(v_last_real, hint_last_real)
-                d_real_loss = discriminator_loss(d_real,
-                                                  (1 - art_mask[:, 0, -1, :, :]).unsqueeze(1),  # [B,1,H,W]
-                                                  valid_mask_h[:, 0:1, -1, :, :])
+                d_logits = D(v_hat_f.detach(), hint_f)
+                d_loss = discriminator_loss(d_logits, given_f, valid_f)
 
-                # 假数据（G生成的）过D（注意：v_completed要detach）
-                v_last_fake = v_completed[:, 0:1, -1, :, :].detach()  # [B, 1, H, W]
-                hint_last_fake = valid_mask_h[:, 0:1, -1, :, :]       # [B, 1, H, W]
-                d_fake = D(v_last_fake, hint_last_fake)
-                d_fake_loss = discriminator_loss(d_fake,
-                                                 art_mask[:, 0, -1, :, :].unsqueeze(1),  # [B,1,H,W]
-                                                 valid_mask_h[:, 0:1, -1, :, :])
-
-                d_total_loss = (d_real_loss + d_fake_loss) * 0.5
-                d_total_loss.backward()
+                d_loss.backward()
                 torch.nn.utils.clip_grad_norm_(D.parameters(), cfg.grad_clip)
                 optim_D.step()
 
@@ -549,38 +634,51 @@ def train_joint(chain_mode=None):
                 optim_G.zero_grad()
                 optim_P.zero_grad()
 
-                # G的重建损失（在人工缺失区域）
+                # G的重建损失（在所有帧的人工缺失区域）
                 recon_loss = reconstruction_loss(v_completed,
                                                   hx[:, 0:1, :, :, :],
                                                   art_mask[:, 0:1, :, :, :],
                                                   valid_mask_h[:, 0:1, :, :, :])
 
-                # G的对抗损失（欺骗D）
-                v_last_for_g = v_completed[:, 0:1, -1, :, :]  # [B, 1, H, W]，不detach！保持梯度
-                hint_for_g = valid_mask_h[:, 0:1, -1, :, :]
-                d_logits_g = D(v_last_for_g, hint_for_g)
-                adv_loss = generator_adv_loss(d_logits_g,
-                                              art_mask[:, 0, -1, :, :].unsqueeze(1),
-                                              valid_mask_h[:, 0:1, -1, :, :])
+                # G的对抗损失（欺骗D：让 D 在所有帧的人工缺失区输出"观测=1"）
+                v_hat_for_g = v_true_f * given_f + v_gain_f * (1.0 - given_f)
+                d_logits_g = D(v_hat_for_g, hint_f)
+                adv_loss = generator_adv_loss(
+                    d_logits_g,
+                    art_mask[:, 0:1].reshape(Bn, 1, H, W),
+                    valid_f)
 
                 # TV平滑损失
                 tv = tv_loss(v_completed, art_mask[:, 0:1, :, :, :], valid_mask_h[:, 0:1, :, :, :])
 
-                # 构建预测器输入
-                features = hx[:, 1:cfg.phys_channels, :, :, :]
-                pred_in = torch.cat([
-                    v_completed,  # 这里v_completed会继续传递梯度到G！
-                    features,
-                    hm[:, 0:1, :, :, :],
-                    hr[:, 0:1, :, :, :]
-                ], dim=1)
+                # [高频] target 帧孔内小波损失（默认关闭；只加在 D 链路联合更新里）
+                wave = v_completed.new_zeros(())
+                if cfg.joint_wavelet_weight > 0:
+                    wave = target_wavelet_loss(
+                        v_completed[:, :, target_t],
+                        hx[:, 0:1, target_t],
+                        (art_mask[:, 0:1, target_t] > 0.5).float()
+                        * valid_mask_h[:, 0:1, target_t],
+                        hf_only=cfg.joint_wavelet_hf_only)
+
+                # 构建预测器输入（只用风速通道 V）
+                # [口径] "recon" 用 G 整窗重建；"fill" 只把孔换成补全值、其余保持观测
+                pred_v = select_pred_v_series(
+                    v_completed, hx, art_mask, resolve_mode(cfg))
+                pred_in = pred_v  # [B, 1, Tin, H, W]，"recon" 下会继续传递梯度到 G
 
                 pred_in_p = pred_in.permute(0, 2, 1, 3, 4).contiguous()
                 out_pred = P(pred_in_p)  # [B, Tout, 1, H, W]
 
                 # [P1-1 FIX] 多步预测损失：对所有配置的步长都计算loss
                 # [FIX] fx布局是[B,C,T,H,W]，时间在dim=2，必须在dim=2切+固定通道0
-                pred_mae_total = torch.tensor(0.0, device=device)
+                # [FIX] 初值改成 out_pred 派生的零值以保留 grad_fn。torch.tensor(0.0)
+                # 不带 grad：当整个 batch 的未来掩码 (fm*fr) 全 0（窗口落在隔离带或整帧
+                # NaN 上）时，masked_prediction_loss 的 denominator==0 分支返回
+                # pred.new_zeros(()) 同样无 grad，total_loss 退化为纯常数，
+                # backward() 抛 "element 0 of tensors does not require grad"。
+                # 改后最坏情况是该 batch 梯度全 0（等于跳过），不会再崩。
+                pred_mae_total = out_pred.sum() * 0.0
                 for pred_step in cfg.multi_step_predictions:
                     if pred_step <= out_pred.shape[1]:
                         # 正确切片：通道0(V) + 时间维pred_step-1:pred_step
@@ -595,41 +693,50 @@ def train_joint(chain_mode=None):
 
                 # [P0-2 FIX] 关键：合并所有损失，一次backward！
                 # 这样pred_mae的梯度可以同时流向G（通过v_completed）和P
-                total_loss = (cfg.recon_weight * recon_loss) + \
-                             adv_loss + \
-                             (0.1 * tv) + \
+                total_loss = (getattr(cfg, "joint_recon_weight", cfg.recon_weight) * recon_loss) + \
+                             (getattr(cfg, "adv_weight", 0.1) * adv_loss) + \
+                             (getattr(cfg, "tv_weight", 0.1) * tv) + \
+                             (cfg.joint_wavelet_weight * wave) + \
                              (cfg.lambda_pred * pred_mae)
 
                 assert torch.isfinite(total_loss).all(), "Fatal Error: Loss is NaN/Inf"
                 total_loss.backward()
 
-                # 分别裁剪并更新G和P
+                # 分别裁剪并更新G和P（R 在 optim_G 里，必须一起裁剪，否则 R 的梯度
+                # 不参与裁剪，长尾梯度会污染联合优化）
                 torch.nn.utils.clip_grad_norm_(G.parameters(), cfg.grad_clip)
+                if R is not None and R.training:
+                    torch.nn.utils.clip_grad_norm_(R.parameters(), cfg.grad_clip)
                 torch.nn.utils.clip_grad_norm_(P.parameters(), cfg.grad_clip)
                 optim_G.step()  # G被recon+adv+tv+pred_mae共同更新 ✅
                 optim_P.step()  # P只被pred_mae更新（其他项不经过P）✅
 
                 recon_loss_val = recon_loss.detach()
                 adv_loss_val = adv_loss.detach()
+                tv_loss_val = tv.detach()
+                wave_loss_val = wave.detach()
 
             else:
                 # A/B/C链路：只有P的训练（无GAN）
                 optim_P.zero_grad()
 
-                features = hx[:, 1:cfg.phys_channels, :, :, :]
-                pred_in = torch.cat([
-                    v_completed,
-                    features,
-                    hm[:, 0:1, :, :, :],
-                    hr[:, 0:1, :, :, :]
-                ], dim=1)
+                # 构建预测器输入（只用风速通道 V）
+                pred_v = select_pred_v_series(
+                    v_completed, hx, art_mask, resolve_mode(cfg))
+                pred_in = pred_v
 
                 pred_in_p = pred_in.permute(0, 2, 1, 3, 4).contiguous()
                 out_pred = P(pred_in_p)
 
                 # 多步预测损失
                 # [FIX] fx布局是[B,C,T,H,W]，时间在dim=2，必须在dim=2切+固定通道0
-                pred_mae_total = torch.tensor(0.0, device=device)
+                # [FIX] 初值改成 out_pred 派生的零值以保留 grad_fn。torch.tensor(0.0)
+                # 不带 grad：当整个 batch 的未来掩码 (fm*fr) 全 0（窗口落在隔离带或整帧
+                # NaN 上）时，masked_prediction_loss 的 denominator==0 分支返回
+                # pred.new_zeros(()) 同样无 grad，total_loss 退化为纯常数，
+                # backward() 抛 "element 0 of tensors does not require grad"。
+                # 改后最坏情况是该 batch 梯度全 0（等于跳过），不会再崩。
+                pred_mae_total = out_pred.sum() * 0.0
                 for pred_step in cfg.multi_step_predictions:
                     if pred_step <= out_pred.shape[1]:
                         # 正确切片：通道0(V) + 时间维pred_step-1:pred_step
@@ -649,20 +756,28 @@ def train_joint(chain_mode=None):
 
                 recon_loss_val = torch.tensor(0.0, device=device)
                 adv_loss_val = torch.tensor(0.0, device=device)
+                tv_loss_val = torch.tensor(0.0, device=device)
+                wave_loss_val = torch.tensor(0.0, device=device)
 
             epoch_pred_loss += pred_mae.item()
             epoch_recon_loss += recon_loss_val.item()
             epoch_adv_loss += adv_loss_val.item()
+            epoch_tv_loss += tv_loss_val.item()
+            epoch_wave_loss += wave_loss_val.item()
             pbar.set_postfix({
                 'P_MAE': f'{pred_mae.item():.4f}',
                 'Recon': f'{recon_loss_val.item():.4f}' if use_gan else 'N/A',
-                'Adv': f'{adv_loss_val.item():.4f}' if use_gan else 'N/A'
+                'Adv': f'{adv_loss_val.item():.4f}' if use_gan else 'N/A',
+                'TV': f'{tv_loss_val.item():.4f}' if use_gan else 'N/A',
+                'Wave': f'{wave_loss_val.item():.4f}' if use_gan else 'N/A'
             })
 
         # --- Epoch 结束处理 ---
         avg_pred_loss = epoch_pred_loss / max(len(train_loader), 1)
         avg_recon_loss = epoch_recon_loss / max(len(train_loader), 1)
         avg_adv_loss = epoch_adv_loss / max(len(train_loader), 1)
+        avg_tv_loss = epoch_tv_loss / max(len(train_loader), 1)
+        avg_wave_loss = epoch_wave_loss / max(len(train_loader), 1)
         current_lr = optim_P.param_groups[0]['lr']  # 使用P的lr（P总是训练的）
 
         # 写入训练日志
@@ -670,9 +785,12 @@ def train_joint(chain_mode=None):
             'epoch': epoch + 1,
             'pred_mae': f'{avg_pred_loss:.6f}',
             'val_mae': f'{val_mae:.6f}',
+            'val_completion': f'{val_completion:.6f}',
             'recon_loss': f'{avg_recon_loss:.6f}',
             'adv_loss': f'{avg_adv_loss:.6f}',
-            'total_loss': f'{cfg.lambda_pred * avg_pred_loss + cfg.recon_weight * avg_recon_loss + avg_adv_loss:.6f}',
+            'tv_loss': f'{avg_tv_loss:.6f}',
+            'wave_loss': f'{avg_wave_loss:.6f}',
+            'total_loss': f'{cfg.lambda_pred * avg_pred_loss + getattr(cfg, "joint_recon_weight", cfg.recon_weight) * avg_recon_loss + getattr(cfg, "adv_weight", 0.1) * avg_adv_loss + getattr(cfg, "tv_weight", 0.1) * avg_tv_loss + cfg.joint_wavelet_weight * avg_wave_loss:.6f}',
             'learning_rate': f'{current_lr:.8f}'
         })
         csv_file.flush()
@@ -686,28 +804,33 @@ def train_joint(chain_mode=None):
             (epoch + 1) % cfg.eval_val_epochs == 0
 
         if do_val:
-            _, val_mae = evaluate_on_test(
+            _, val_mae, val_completion = evaluate_on_test(
                 G, P, R, refiner_phys_channels, refiner_n_wavelet_levels,
-                val_loader, norm, cfg, device, chain_mode=chain_mode
+                val_loader, norm, cfg, device, chain_mode=chain_mode,
+                return_completion=True, split="val"
             )
-            print(f"  Val P_MAE: {val_mae:.6f} (Best: {best_val_mae:.6f})")
-            is_best = val_mae < best_val_mae
+            lam_rec = float(getattr(cfg, "lambda_val_recon", 1.0))
+            val_score = val_mae + lam_rec * val_completion
+            print(f"  Val P_MAE: {val_mae:.6f} | Val C_MAE(norm): "
+                  f"{val_completion:.6f} | Score: {val_score:.6f} "
+                  f"(Best: {best_val_score:.6f})")
+            is_best = val_score < best_val_score
             if is_best:
-                best_val_mae = val_mae
+                best_val_score = val_score
                 patience_counter = 0
             else:
                 patience_counter += 1
             # 学习率衰减（按验证次数，内部计数）
             if sch_G is not None:
-                sch_G.step(val_mae)
+                sch_G.step(val_score)
             sch_P.step(val_mae)
             if patience_counter >= cfg.early_stopping_patience:
                 stop_now = True
         elif val_loader is None:
             # 无验证集：回退到训练 P_MAE
-            is_best = avg_pred_loss < best_val_mae
+            is_best = avg_pred_loss < best_val_score
             if is_best:
-                best_val_mae = avg_pred_loss
+                best_val_score = avg_pred_loss
                 patience_counter = 0
             else:
                 patience_counter += 1
@@ -718,12 +841,16 @@ def train_joint(chain_mode=None):
         # [P0-4 FIX] 保存粒度三档：best / last / 每 save_every_n_epochs 的周期 checkpoint，
         # 其余 epoch 不再写任何全量文件
         is_periodic = ((epoch + 1) % cfg.save_every_n_epochs == 0)
-        save_checkpoint(epoch, G, D, P, R, norm, cfg, is_best=is_best, is_last=is_last,
-                        save_epoch_ckpt=is_periodic and not is_best and not is_last)
+        # [RESUME] 每个 epoch 都覆盖写 joint_last.pth，作为断点续训的锚点
+        save_checkpoint(epoch, G, D, P, R, norm, cfg, is_best=is_best, is_last=True,
+                        save_epoch_ckpt=is_periodic and not is_best)
 
-        print(f"Epoch {epoch+1}/{cfg.epochs} [{chain_mode}] - Train P_MAE: {avg_pred_loss:.6f} | Val P_MAE: {val_mae:.6f} (Best: {best_val_mae:.6f})")
+        print(f"Epoch {epoch+1}/{cfg.epochs} [{chain_mode}] - Train P_MAE: {avg_pred_loss:.6f} | Val P_MAE: {val_mae:.6f} | Val C_MAE: {val_completion:.6f} (Best score: {best_val_score:.6f})")
         if use_gan and train_G:
             print(f"  Recon Loss: {avg_recon_loss:.6f}, Adv Loss: {avg_adv_loss:.6f}")
+
+        # 每个 epoch 末尾清显存碎片，防止长时间训练 OOM 静默退出
+        torch.cuda.empty_cache()
 
         # 早停检查
         if stop_now:

@@ -93,11 +93,11 @@ def collect_results(output_base_dir):
                     'Chain': mode,
                     'Chain_Name': chain_names.get(mode, mode),
                     'Prediction_Step': int(step_num),
-                    'Time_Min': int(step_num) * 5,
+                    'Time_Min': int(step_num) * 9,
                     'MAE': metrics['mae'],
                     'RMSE': metrics['rmse'],
                     'Correlation': metrics['corr'],
-                    'SSIM': metrics['ssim'],
+                    'W-HFF': metrics['whff'],
                     'Valid_Pixel_Ratio': metrics['valid_ratio']
                 })
 
@@ -131,16 +131,16 @@ def generate_comparison_table(results, output_path):
         # 按预测步长分组生成表格
         for pred_step in sorted(df['Prediction_Step'].unique()):
             step_df = df[df['Prediction_Step'] == pred_step]
-            time_min = int(pred_step) * 5
+            time_min = int(pred_step) * 9
 
             f.write(f"## 预测步长: {pred_step} 步 ({time_min} 分钟)\n\n")
-            f.write("| 链路 | 方法 | MAE ↓ | RMSE ↓ | Corr ↑ | SSIM ↑ | 有效像素% |\n")
-            f.write("|------|------|-------|--------|--------|--------|----------|\n")
+            f.write("| 链路 | 方法 | MAE ↓ | RMSE ↓ | Corr ↑ | W-HFF ↓ | 有效像素% |\n")
+            f.write("|------|------|-------|--------|--------|---------|----------|\n")
 
             for _, row in step_df.iterrows():
                 f.write(f"| {row['Chain']} | {row['Chain_Name']} "
                        f"| {row['MAE']:.6f} | {row['RMSE']:.6f} "
-                       f"| {row['Correlation']:.4f} | {row['SSIM']:.4f} "
+                       f"| {row['Correlation']:.4f} | {row['W-HFF']:.4f} "
                        f"| {row['Valid_Pixel_Ratio']*100:.2f}% |\n")
 
             f.write("\n")
@@ -165,7 +165,7 @@ def generate_comparison_table(results, output_path):
 
     for pred_step in sorted(df['Prediction_Step'].unique()):
         step_df = df[df['Prediction_Step'] == pred_step]
-        time_min = int(pred_step) * 5
+        time_min = int(pred_step) * 9
         print(f"\n⏱️  预测 {pred_step} 步 ({time_min} 分钟):")
         print(f"{'-'*60}")
 

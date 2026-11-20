@@ -10,6 +10,54 @@ from untils.data import pad_to, crop_to
 from . import nn_models
 
 
+# ---------------------------- 早停 / 验证评估 ----------------------------
+
+class _EarlyStopper:
+    """验证集早停：记录 best state_dict，patience 触发后恢复。"""
+
+    def __init__(self, patience):
+        self.patience = patience
+        self.best_val = float("inf")
+        self.best_state = None
+        self.bad = 0
+
+    def step(self, val_loss, model):
+        """返回 True 表示应停止训练。"""
+        if val_loss < self.best_val:
+            self.best_val = val_loss
+            self.best_state = {k: v.detach().cpu().clone()
+                               for k, v in model.state_dict().items()}
+            self.bad = 0
+            return False
+        self.bad += 1
+        return self.bad >= self.patience
+
+    def restore(self, model):
+        if self.best_state is not None:
+            model.load_state_dict(self.best_state)
+
+
+def _val_mse(model, method, val_windows, device):
+    """在 val 窗口上算补全 MSE（art 区域，归一化 V）。调用方负责 model.eval()。"""
+    total = 0.0
+    n = 0.0
+    with torch.no_grad():
+        for win in val_windows:
+            if method in ("brits", "saits"):
+                comp = patch_infer(model, win, device)
+            elif method in ("hess", "biconvlstm"):
+                comp = grid_infer(model, win, device)
+            elif method in ("cgan", "dsaunet"):
+                comp = frame_grid_infer(model, win, device)
+            else:
+                continue
+            clean = win["clean"][..., 0]
+            art = win["art"]
+            total += float(((comp - clean) ** 2 * art).sum())
+            n += float(art.sum())
+    return total / max(n, 1.0)
+
+
 # ---------------------------- 通用 ----------------------------
 
 def make_delta(m):
@@ -80,17 +128,20 @@ def _patch_train_seqs(windows, p, multi_channel=False):
     return seqs
 
 
-def train_patch(name, windows, epochs, device=cfg.DEVICE):
+def train_patch(name, windows, epochs, val_windows=None, lr=None,
+                patience=cfg.EARLY_STOP_PATIENCE, device=cfg.DEVICE):
     p = cfg.PATCH
     n_v = p * p
     n_in = cfg.PHYS_CHANNELS * n_v
+    lr = lr if lr is not None else cfg.METHOD_LR.get(name, cfg.LR)
     if name == "brits":
         model = nn_models.BRITS(n_v, n_in, hidden=64)
     else:
         model = nn_models.SAITS(n_v, n_in)
     model.to(device)
-    opt = torch.optim.Adam(model.parameters(), lr=cfg.LR, betas=getattr(cfg, 'BETAS', (0.5, 0.999)))
+    opt = torch.optim.Adam(model.parameters(), lr=lr, betas=getattr(cfg, 'BETAS', (0.5, 0.999)))
 
+    stopper = _EarlyStopper(patience) if val_windows else None
     seqs = _patch_train_seqs(windows, p, multi_channel=True)
     for ep in range(epochs):
         np.random.shuffle(seqs)
@@ -108,7 +159,20 @@ def train_patch(name, windows, epochs, device=cfg.DEVICE):
             loss.backward()
             opt.step()
             tot += loss.item()
-        print(f"  [{name}] epoch {ep+1}/{epochs} loss={tot/max(1,len(seqs)//32):.5f}")
+        train_loss = tot / max(1, len(seqs) // 32)
+        if stopper is not None:
+            model.eval()
+            val_mse = _val_mse(model, name, val_windows, device)
+            model.train()
+            print(f"  [{name}] epoch {ep+1}/{epochs} loss={train_loss:.5f} val_mse={val_mse:.5f}")
+            if stopper.step(val_mse, model):
+                print(f"  [{name}] 早停 @ epoch {ep+1}")
+                break
+        else:
+            print(f"  [{name}] epoch {ep+1}/{epochs} loss={train_loss:.5f}")
+    if stopper is not None and stopper.best_state is not None:
+        stopper.restore(model)
+        print(f"  [{name}] 恢复 best（val_mse={stopper.best_val:.5f}）")
     model.eval()
     return model
 
@@ -143,11 +207,14 @@ def _pad_seq(arr):
     return pad_to(arr)
 
 
-def train_grid(name, windows, epochs, device=cfg.DEVICE):
+def train_grid(name, windows, epochs, val_windows=None, lr=None,
+               patience=cfg.EARLY_STOP_PATIENCE, device=cfg.DEVICE):
     partial = (name == "hess")
+    lr = lr if lr is not None else cfg.METHOD_LR.get(name, cfg.LR)
     model = nn_models.MemoryUNet(base=16, partial=partial).to(device)
-    opt = torch.optim.Adam(model.parameters(), lr=cfg.LR, betas=getattr(cfg, 'BETAS', (0.5, 0.999)))
+    opt = torch.optim.Adam(model.parameters(), lr=lr, betas=getattr(cfg, 'BETAS', (0.5, 0.999)))
 
+    stopper = _EarlyStopper(patience) if val_windows else None
     for ep in range(epochs):
         order = np.random.permutation(len(windows))
         tot = 0.0
@@ -175,7 +242,20 @@ def train_grid(name, windows, epochs, device=cfg.DEVICE):
             opt.step()
             tot += loss.item()
             cnt += 1
-        print(f"  [{name}] epoch {ep+1}/{epochs} loss={tot/max(1,cnt):.5f}")
+        train_loss = tot / max(1, cnt)
+        if stopper is not None:
+            model.eval()
+            val_mse = _val_mse(model, name, val_windows, device)
+            model.train()
+            print(f"  [{name}] epoch {ep+1}/{epochs} loss={train_loss:.5f} val_mse={val_mse:.5f}")
+            if stopper.step(val_mse, model):
+                print(f"  [{name}] 早停 @ epoch {ep+1}")
+                break
+        else:
+            print(f"  [{name}] epoch {ep+1}/{epochs} loss={train_loss:.5f}")
+    if stopper is not None and stopper.best_state is not None:
+        stopper.restore(model)
+        print(f"  [{name}] 恢复 best（val_mse={stopper.best_val:.5f}）")
     model.eval()
     return model
 
@@ -218,15 +298,18 @@ def _batch_tensors(batch, device):
     return x, m, tv, art
 
 
-def train_frame_grid(name, windows, epochs, device=cfg.DEVICE):
+def train_frame_grid(name, windows, epochs, val_windows=None, lr=None,
+                     patience=cfg.EARLY_STOP_PATIENCE, device=cfg.DEVICE):
     X, M, TV, ART = _frame_samples(windows)
     n = len(X)
     bs = max(1, cfg.BATCH_SIZE)
+    lr = lr if lr is not None else cfg.METHOD_LR.get(name, cfg.LR)
 
     if name == "dsaunet":
         model = nn_models.DSAUNet().to(device)
-        opt = torch.optim.Adam(model.parameters(), lr=cfg.LR,
+        opt = torch.optim.Adam(model.parameters(), lr=lr,
                                betas=getattr(cfg, "BETAS", (0.5, 0.999)))
+        stopper = _EarlyStopper(patience) if val_windows else None
         for ep in range(epochs):
             order = np.random.permutation(n)
             tot = 0.0
@@ -242,16 +325,30 @@ def train_frame_grid(name, windows, epochs, device=cfg.DEVICE):
                 opt.step()
                 tot += loss.item()
                 cnt += 1
-            print(f"  [{name}] epoch {ep+1}/{epochs} loss={tot/max(1,cnt):.5f}")
+            train_loss = tot / max(1, cnt)
+            if stopper is not None:
+                model.eval()
+                val_mse = _val_mse(model, name, val_windows, device)
+                model.train()
+                print(f"  [{name}] epoch {ep+1}/{epochs} loss={train_loss:.5f} val_mse={val_mse:.5f}")
+                if stopper.step(val_mse, model):
+                    print(f"  [{name}] 早停 @ epoch {ep+1}")
+                    break
+            else:
+                print(f"  [{name}] epoch {ep+1}/{epochs} loss={train_loss:.5f}")
+        if stopper is not None and stopper.best_state is not None:
+            stopper.restore(model)
+            print(f"  [{name}] 恢复 best（val_mse={stopper.best_val:.5f}）")
         model.eval()
         return model
 
     # cgan：U-Net++ 生成器 + 条件 PatchGAN
     g = nn_models.NestedUNet().to(device)
     d = nn_models.CondPatchDisc().to(device)
-    opt_g = torch.optim.Adam(g.parameters(), lr=cfg.LR, betas=cfg.BETAS)
-    opt_d = torch.optim.Adam(d.parameters(), lr=cfg.LR, betas=cfg.BETAS)
+    opt_g = torch.optim.Adam(g.parameters(), lr=lr, betas=cfg.BETAS)
+    opt_d = torch.optim.Adam(d.parameters(), lr=lr, betas=cfg.BETAS)
 
+    stopper = _EarlyStopper(patience) if val_windows else None
     for ep in range(epochs):
         order = np.random.permutation(n)
         gtot = dtot = 0.0
@@ -284,8 +381,21 @@ def train_frame_grid(name, windows, epochs, device=cfg.DEVICE):
             gtot += gloss.item()
             dtot += dloss.item()
             cnt += 1
-        print(f"  [{name}] epoch {ep+1}/{epochs} "
-              f"G={gtot/max(1,cnt):.4f} D={dtot/max(1,cnt):.4f}")
+        if stopper is not None:
+            g.eval()
+            val_mse = _val_mse(g, name, val_windows, device)
+            g.train()
+            print(f"  [{name}] epoch {ep+1}/{epochs} "
+                  f"G={gtot/max(1,cnt):.4f} D={dtot/max(1,cnt):.4f} val_mse={val_mse:.5f}")
+            if stopper.step(val_mse, g):
+                print(f"  [{name}] 早停 @ epoch {ep+1}")
+                break
+        else:
+            print(f"  [{name}] epoch {ep+1}/{epochs} "
+                  f"G={gtot/max(1,cnt):.4f} D={dtot/max(1,cnt):.4f}")
+    if stopper is not None and stopper.best_state is not None:
+        stopper.restore(g)
+        print(f"  [{name}] 恢复 best（val_mse={stopper.best_val:.5f}）")
     g.eval()
     return g
 

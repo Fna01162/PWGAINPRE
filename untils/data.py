@@ -93,6 +93,17 @@ def random_wrap_interval(start,length,width=ORI_W):
     return ((np.arange(length)+int(start))%width).astype(np.int64)
 
 
+def structural_mask_seed(split, rate, window_index, base_seed=42):
+    """评估/验证/补全对比共用的窗口级掩码种子（三者必须一致）。
+
+    compare/common/masks.py::window_seed、test_joint.generate_fixed_test_mask
+    都调用本函数，保证同一 (split, rate, window_index) 得到完全相同的掩码。
+    """
+    key = int(round(float(rate) * 100))
+    split_seed = {"train": 101, "val": 202, "test": 303}.get(str(split), 0)
+    return (int(base_seed) + split_seed + key + int(window_index) * 7919) % (2 ** 32)
+
+
 def _continuous_ray_mask(H,W,n_rays,start=None):
     m=np.zeros((H,W),dtype=np.float32)
     n_rays=max(1,min(int(n_rays),W))
@@ -229,23 +240,51 @@ def generate_structural_missing_mask(obs,rel=None,target_rate=0.06,wedge_min=2,w
 
 
 def _pure_structural_mask(allowed, drop_prob):
+    """结构楔掩码，覆盖率按 allowed 校准到 drop_prob（默认 0.30）。
+
+    两个连续楔：近端整列楔（全高度）+ 远端宽楔（下 1-far_ratio 行）。
+    楔宽由二分搜索确定，使 (楔∩allowed)/allowed ≈ drop_prob；不再用
+    drop_prob*10 的固定列宽（那只能覆盖约 5%）。只改宽度、不随机补删像素，
+    保持楔的连续性。
+    """
     H, W = allowed.shape
-    n_wedge = max(1, int(drop_prob * 10))
-    n_far_wedge = max(2, int(drop_prob * 25))
+    allowed = allowed.astype(bool)
+    n_allowed = int(allowed.sum())
+    if n_allowed == 0:
+        return np.zeros((H, W), dtype=np.float32)
+
+    rate = float(np.clip(drop_prob, 0.0, 0.95))
+    target_n = max(1, int(round(rate * n_allowed)))
+
     far_ratio = np.random.uniform(0.3, 0.7)
-
-    m = np.zeros((H, W), dtype=np.float32)
-
-    wedge_start = np.random.randint(0, W)
-    wedge_idx = random_wrap_interval(wedge_start, n_wedge, W)
-    m[:, wedge_idx] = 1.0
-
-    far_start_gate = int(H * (1.0 - far_ratio))
+    near_start = np.random.randint(0, W)
     far_start = np.random.randint(0, W)
-    far_idx = random_wrap_interval(far_start, n_far_wedge, W)
-    m[far_start_gate:, far_idx] = 1.0
+    far_gate = int(H * (1.0 - far_ratio))
+    far_gate = min(max(far_gate, 0), H)
 
-    return m * allowed.astype(np.float32)
+    def _build(nw, nf):
+        m = np.zeros((H, W), dtype=np.float32)
+        m[:, random_wrap_interval(near_start, nw, W)] = 1.0
+        if far_gate < H and nf > 0:
+            m[far_gate:, random_wrap_interval(far_start, nf, W)] = 1.0
+        return m * allowed
+
+    def _widths(near_cols):
+        far_cols = int(round(near_cols / max(1e-6, 1.0 - far_ratio)))
+        return min(near_cols, W), min(max(far_cols, 1), W)
+
+    full = _build(*_widths(W))
+    if int(full.sum()) < target_n:
+        return full
+
+    lo, hi = 1, W
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if int(_build(*_widths(mid)).sum()) >= target_n:
+            hi = mid
+        else:
+            lo = mid + 1
+    return _build(*_widths(lo))
 
 
 def generate_pure_structural_missing_mask(B, H, W, device, drop_prob, cfg=None, valid_mask=None):
@@ -259,12 +298,184 @@ def generate_pure_structural_missing_mask(B, H, W, device, drop_prob, cfg=None, 
             vm = vm[:, 0]
         allowed = vm
 
-    out = np.zeros((B, H, W), dtype=np.float32)
+    # 只在真实 85x125 区域挖孔；padding 由 replicate 填充，不可当作真值。
+    # 这样 train / train_joint / test_joint / compare 在同一 seed 下得到同一掩码。
+    crop = (H >= PAD_TOP + ORI_H) and (W >= PAD_LEFT + ORI_W)
+    if crop:
+        gh, gw = ORI_H, ORI_W
+        allowed_work = allowed[..., PAD_TOP:PAD_TOP + gh, PAD_LEFT:PAD_LEFT + gw]
+    else:
+        gh, gw = H, W
+        allowed_work = allowed
+
+    out_work = np.zeros((B, gh, gw), dtype=np.float32)
     rates = []
     for b in range(B):
-        out[b] = _pure_structural_mask(allowed[b] > 0.5, drop_prob)
-        rates.append(float(out[b].sum() / max((allowed[b] > 0.5).sum(), 1)))
+        out_work[b] = _pure_structural_mask(allowed_work[b] > 0.5, drop_prob)
+        rates.append(float(out_work[b].sum() / max((allowed_work[b] > 0.5).sum(), 1)))
 
+    if crop:
+        out = np.zeros((B, H, W), dtype=np.float32)
+        out[..., PAD_TOP:PAD_TOP + gh, PAD_LEFT:PAD_LEFT + gw] = out_work
+    else:
+        out = out_work
+    return torch.from_numpy(out[:, None]).float().to(device), rates
+
+
+def _v2d_params(seed, W):
+    """V2d 形态随机参数，逐窗口独立采样。
+
+    形式统一、细节每次不同：
+      - 楔数量随机 5~11
+      - 近端条宽随机 2~10 列（有粗有细）
+      - 远端扇角随机 4~14 列（有宽有窄），恒大于近端条宽
+      - 远端扇起始随机 0.58~0.86（整体偏浅，仍有深有浅）
+      - 方位均匀铺开后加随机抖动
+    """
+    rng = np.random.default_rng(int(seed))
+    n = int(rng.integers(4, 8 + 1))
+    step = W / n
+    starts = (np.round(np.arange(n) * step
+                       + rng.uniform(-0.28, 0.28, n) * step)
+              ).astype(int) % W
+    strip_ws = rng.integers(2, 9 + 1, size=n)
+    fan_ws = rng.integers(4, 12 + 1, size=n)
+    fan_ws = np.maximum(fan_ws, strip_ws + 1)
+    far_fracs = rng.uniform(0.56, 0.86, size=n)
+    return starts, strip_ws, fan_ws, far_fracs
+
+
+def _v2d_build(starts, strip_ws, fan_ws, far_fracs, near_shift, H, W):
+    """渲染 V2d 楔形掩码。
+
+    用随机浮点模板而非布尔索引赋值：避免某些核数>1 的 numpy/OpenBLAS 构建
+    触发 "A global iterator flag was passed as a per-operand flag" 的
+    ValueError（远端扇较宽时尤其容易踩到），同时保持逐格独立写入语义。
+    """
+    ns = float(near_shift)
+    tpl = np.zeros((H, W), dtype=np.float32)
+    for s, sw, f, ff in zip(starts, strip_ws, fan_ws, far_fracs):
+        sw = int(sw)
+        f = int(f)
+        if f <= 0:
+            continue
+        fg = int(round(H * ff))
+        sg = int(round(H * ns))
+        if sg >= fg:
+            sg = max(fg - 1, 0)
+        if sg < fg and sw > 0:
+            c0 = int(s) - sw // 2
+            r = np.random.rand(fg - sg, sw)
+            cc = (np.arange(sw) + c0) % W
+            for _k in range(sw):
+                tpl[sg:fg, int(cc[_k])] = r[:, _k] + 1.0
+        c0f = int(s) - f // 2
+        r2 = np.random.rand(H - fg, f)
+        ccf = (np.arange(f) + c0f) % W
+        for _k in range(f):
+            tpl[fg:, int(ccf[_k])] = r2[:, _k] + 1.0
+    return tpl > 0.5
+
+
+def _v2d_calibrate(starts, strip_ws, fan_ws, far_fracs, allowed,
+                   target=0.30, near_shift_max=0.36):
+    """粗搜索(后移近端起点+缩放扇宽) -> 细搜索扇宽 -> 逐楔增删列，压住覆盖率偏差。"""
+    H, W = allowed.shape
+    target_n = float(target) * float(allowed.sum())
+    coarse = None
+    for ns in np.arange(0.0, near_shift_max + 1e-9, 0.02):
+        for sc in np.arange(0.5, 1.5, 0.02):
+            fw = np.maximum(np.round(fan_ws * sc).astype(int), strip_ws + 1)
+            fw = np.clip(fw, 1, W)
+            mm = _v2d_build(starts, strip_ws, fw, far_fracs, ns, H, W) & allowed
+            err = abs(mm.sum() - target_n)
+            if coarse is None or err < coarse[0]:
+                coarse = (err, ns, fw)
+    _, ns0, fw0 = coarse
+
+    best = None
+    for sc in np.arange(0.94, 1.06, 0.01):
+        fw = np.maximum(np.round(fw0 * sc).astype(int), strip_ws + 1)
+        fw = np.clip(fw, 1, W)
+        mm = _v2d_build(starts, strip_ws, fw, far_fracs, ns0, H, W) & allowed
+        err = abs(mm.sum() - target_n)
+        if best is None or err < best[0]:
+            best = (err, fw)
+
+    fw = best[1].copy()
+    n = len(starts)
+    order = list(np.argsort(-(fw - strip_ws)))
+    ptr = 0
+    for _ in range(600):
+        mm = _v2d_build(starts, strip_ws, fw, far_fracs, ns0, H, W) & allowed
+        cur = mm.sum()
+        if abs(cur - target_n) <= max(1.0, 0.004 * target_n):
+            break
+        if cur > target_n:
+            moved = False
+            for _try in range(n):
+                k = order[ptr % n]
+                ptr += 1
+                if fw[k] - 1 > strip_ws[k]:
+                    fw[k] -= 1
+                    moved = True
+                    break
+            if not moved:
+                break
+        else:
+            k = order[ptr % n]
+            ptr += 1
+            if fw[k] + 1 <= W:
+                fw[k] += 1
+    return mm.astype(np.float32)
+
+
+def generate_v2d_structural_missing_mask(B, H, W, device, drop_prob,
+                                         seed=None, valid_mask=None):
+    """V2d 结构缺失掩码：多楔细条 + 远端小扇，逐窗口随机形态。
+
+    与 generate_pure_structural_missing_mask 同样只在真实 85x125 区域挖孔，
+    训练 / 评估 / 可视化三处共用，保证口径完全一致。
+    """
+    if valid_mask is None:
+        allowed = np.ones((B, H, W), dtype=np.float32)
+    else:
+        vm = valid_mask.detach().float().cpu().numpy()
+        if vm.ndim == 5:
+            vm = vm[:, 0, 0]
+        elif vm.ndim == 4:
+            vm = vm[:, 0]
+        allowed = vm
+
+    crop = (H >= PAD_TOP + ORI_H) and (W >= PAD_LEFT + ORI_W)
+    if crop:
+        gh, gw = ORI_H, ORI_W
+        allowed_work = allowed[..., PAD_TOP:PAD_TOP + gh, PAD_LEFT:PAD_LEFT + gw]
+    else:
+        gh, gw = H, W
+        allowed_work = allowed
+
+    out_work = np.zeros((B, gh, gw), dtype=np.float32)
+    rates = []
+    for b in range(B):
+        a = allowed_work[b] > 0.5
+        if a.sum() == 0:
+            continue
+        s = int(seed) + b * 7919 if seed is not None else int(np.random.randint(0, 2 ** 31))
+        params = _v2d_params(s, gw)
+        try:
+            m = _v2d_calibrate(*params, a, target=float(np.clip(drop_prob, 0.0, 0.95)))
+            out_work[b] = m
+            rates.append(float(m.sum() / max(a.sum(), 1)))
+        except Exception:
+            # 随机 seed 触发边界参数组合时，本窗口不打人工缺失（全零），不崩训练
+            rates.append(0.0)
+
+    if crop:
+        out = np.zeros((B, H, W), dtype=np.float32)
+        out[..., PAD_TOP:PAD_TOP + gh, PAD_LEFT:PAD_LEFT + gw] = out_work
+    else:
+        out = out_work
     return torch.from_numpy(out[:, None]).float().to(device), rates
 
 
@@ -295,7 +506,7 @@ class Normalizer:
             v=v[np.isfinite(v)].astype(np.float64)
             if len(v)==0:raise ValueError(f"通道{c}没有有效观测")
             if self.method=="minmax":
-                lo,hi=np.percentile(v,self.clip_percentile)
+                lo,hi=np.percentile(v,[100.0-self.clip_percentile,self.clip_percentile])
                 if hi<=lo:hi=lo+1e-6
                 self.lo[c],self.hi[c]=lo,hi
             else:
@@ -472,12 +683,30 @@ class SlidingWindowDataset(Dataset):
 
         total_window = self.input_steps + self.pred_steps
         self.length = max(1, self.arr.shape[0] - total_window + 1)
+        # [多步/隔离带] 剔除"历史帧含 NaN（切分隔离带）"的窗口，避免把全 0 假帧
+        # 当连续历史学（pred_steps 很大时窗口更长，跨过隔离带的概率显著上升）。
+        # 未来帧含 NaN 不在这里剔除：损失侧有 obs 掩码，未来 NaN 帧自然不计入监督。
+        self._valid_idx = self._compute_valid_idx()
+        self.length = len(self._valid_idx)
+
+    def _compute_valid_idx(self):
+        """预计算历史 input_steps 帧内不含 NaN 的窗口起始索引。"""
+        frame_nan = ~np.isfinite(self.arr).all(axis=(1, 2, 3))  # [T] bool，含 NaN=True
+        if not frame_nan.any():
+            return np.arange(self.length)
+        n = self.input_steps
+        cum = np.concatenate([[0], np.cumsum(frame_nan.astype(np.int64))])
+        # 窗口 idx i 的历史 [i, i+n) 内 NaN 帧数（长度 T-n）
+        hist_nan = cum[n:] - cum[:-n]
+        valid = hist_nan[:self.length] == 0
+        return np.where(valid)[0]
 
     def __len__(self):
         return self.length
 
     def __getitem__(self, idx):
         idx = int(idx)
+        idx = int(self._valid_idx[idx])
         total = self.input_steps + self.pred_steps
         end = min(idx + total, self.arr.shape[0])
 

@@ -55,10 +55,9 @@ def window_sector(valid_window, rate, seed):
 
 
 def window_seed(split, rate, window_index):
-    """每个窗口的确定性种子（避免使用 hash()）。"""
-    key = int(round(rate * 100))
-    split_seed = {"train": 101, "val": 202, "test": 303}[split]
-    return cfg.SEED + split_seed + key + int(window_index) * 7919
+    """每个窗口的确定性种子（与 test_joint 验证/测试完全同一公式）。"""
+    from untils.data import structural_mask_seed
+    return structural_mask_seed(split, rate, window_index, cfg.SEED)
 
 
 def actual_rate(art, valid):
@@ -67,10 +66,9 @@ def actual_rate(art, valid):
     return float(art[v].sum()) / max(v.sum(), 1)
 
 
-# ==================== 结构楔掩码（train.py _pure_structural_mask 的 numpy 复现） ====================
-# 真实场景口径：一个随机连续楔（方位列）+ 一个远端楔（下 H*(1-far_ratio) 行起）。
-# 与 train.py untils/data.py::_pure_structural_mask 的构造逻辑逐项一致，
-# 差异仅在于随机源：train.py 用全局 np.random 流，这里用 per-window 独立 rng（可复现）。
+# ==================== 旧版结构楔（薄楔，实际覆盖≈5%，仅历史对照） ====================
+# 注意：主口径已改为 window_train_structural（直接调用 untils.data 的校准版，
+# 实际覆盖率≈drop_prob）。本节的 window_structural 只保留用于复现旧结果。
 
 
 def _structural_mask(allowed, drop_prob, rng):
@@ -105,3 +103,34 @@ def window_structural(valid_window, rate, seed, target_frame):
     allowed = valid_window[target_frame] > 0.5
     art[target_frame] = _structural_mask(allowed, rate, rng)
     return art
+
+
+def window_train_structural(valid_window, rate, seed, target_frame=None):
+    """V2d 结构楔掩码，方案A：同一扇区沿时间持续，打满窗口所有帧。
+
+    物理语义 = 硬件坏射线在时间上持续，每帧缺同一批射线（与 window_sector
+    的"固定扇区所有帧遮相同射线"一致）；target_frame 参数仅为兼容旧调用，
+    不再只遮单帧。
+
+    允许区域 = 窗口内所有帧都有效的射线，保证每帧该位置都有真值；
+    直接复用 untils.data 的 V2d 实现，与 train_joint / test_joint 同源。
+    """
+    import torch
+    from untils.data import generate_v2d_structural_missing_mask, BAD_RAYS, PAD_LEFT, PAD_W
+
+    T, H, W = valid_window.shape
+    allowed = np.all(valid_window > 0.5, axis=0).astype(np.float32)  # [H,W]
+    # 坏射线列（V=0 占位、无真值）不作为补全目标，与 train_joint/test_joint 的
+    # 坏射线清零一致；按 W 判断是否已 padding 来对齐列索引。
+    _off = PAD_LEFT if W >= PAD_W else 0
+    for ray in BAD_RAYS:
+        j = int(ray) + _off
+        if 0 <= j < W:
+            allowed[:, j] = 0.0
+    if allowed.sum() == 0:
+        return np.zeros((T, H, W), dtype=np.float32)
+    out, _ = generate_v2d_structural_missing_mask(
+        1, H, W, torch.device("cpu"), float(rate),
+        seed=int(seed), valid_mask=torch.from_numpy(allowed)[None, None])
+    art0 = out[0, 0].numpy().astype(np.float32)  # [H,W]
+    return np.repeat(art0[None], T, axis=0)

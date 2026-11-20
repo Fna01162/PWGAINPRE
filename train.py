@@ -90,6 +90,16 @@ def train_one_epoch(G,D,R,loader,optim_G,optim_D,cfg,device):
     s={k:0. for k in keys};n=0
     for batch in tqdm(loader,desc="train",leave=False):
         x,m,r,valid=batch;x,m,r,valid=[v.to(device) for v in (x,m,r,valid)]
+        # [根治] 坏射线训练时也当缺失，与推理口径对齐。
+        # raw 坏射线列 obs=1 但 V=0.0 占位，G 被监督成输出 0；推理时 export_data.py
+        # 把 hm/hx 坏射线列清零让 G 外推，分布不匹配导致 OOD 径向伪影。
+        for ray in BAD_RAYS:
+            j = int(ray) + PAD_LEFT
+            if 0 <= j < x.shape[-1]:
+                x[:, 0, :, :, j] = 0.0
+                m[:, :, :, :, j] = 0.0
+                r[:, :, :, :, j] = 0.0
+                valid[:, :, :, :, j] = 0.0
         B,C,T,H,W=x.shape;t=min(int(cfg.target_idx),T-1)
         vobs=m[:,0:1,t];vrel=r[:,0:1,t];vval=valid[:,0:1,t];ve=vrel*vval
         art,rates=prepare_artificial_mask(B,H,W,device,cfg,ve);art=art*ve
@@ -150,6 +160,13 @@ def validate_artificial(G,R,loader,cfg,device):
     maes=mse=cnt=rs=rn=0.
     for batch in loader:
         x,m,r,valid=batch;x,m,r,valid=[v.to(device) for v in (x,m,r,valid)]
+        for ray in BAD_RAYS:
+            j = int(ray) + PAD_LEFT
+            if 0 <= j < x.shape[-1]:
+                x[:, 0, :, :, j] = 0.0
+                m[:, :, :, :, j] = 0.0
+                r[:, :, :, :, j] = 0.0
+                valid[:, :, :, :, j] = 0.0
         B,C,T,H,W=x.shape;t=min(int(cfg.target_idx),T-1)
         vobs=m[:,0:1,t];vrel=r[:,0:1,t];vval=valid[:,0:1,t];ve=vrel*vval
         art,rates=prepare_artificial_mask(B,H,W,device,cfg,ve);art=art*ve;vgiven=vobs*(1-art);given_all=m[:,:,t]*(1-art)

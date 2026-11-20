@@ -3,6 +3,7 @@
 
 所有方法都在同一套固定扇区掩码下比较，保证公平。
 """
+import os
 import sys
 import random
 from pathlib import Path
@@ -18,8 +19,16 @@ COMPARE_DIR = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-DATA_DIR = ROOT / "dataset" / "split_32"
-OUT_DIR = COMPARE_DIR / "outputs"
+# 数据集切换开关，与项目根 config.py 的 PWGAIN_DATASET 同语义：
+# 只有显式设成 25d 才切到 25 天扩集，其余一律退回原 split_32（默认分支不变）。
+# OUT_DIR 同步分到 outputs/25d 子目录，避免新结果覆盖旧的 ckpt_*.pth / completed_*.npy。
+_dataset_tag = os.environ.get("PWGAIN_DATASET", "").strip().lower()
+if _dataset_tag == "25d":
+    DATA_DIR = ROOT / "dataset" / "split_32_25d"
+    OUT_DIR = COMPARE_DIR / "outputs" / "25d"
+else:
+    DATA_DIR = ROOT / "dataset" / "split_32"
+    OUT_DIR = COMPARE_DIR / "outputs"
 MASK_DIR = OUT_DIR / "masks"
 for _d in (OUT_DIR, MASK_DIR):
     _d.mkdir(parents=True, exist_ok=True)
@@ -39,7 +48,27 @@ BAD_RAYS = [73, 74, 75]
 
 # 时间窗口
 INPUT_STEPS = 10
-PRED_STEPS = 1
+# 预测未来长度 = max(MULTI_STEP_PREDICTIONS)（1 帧 ≈ 9 分钟）
+PRED_STEPS = 40
+# 多步预测目标（实测单层帧间隔 ≈ 8.9 分钟，按 9 分钟折算）：
+#   1帧≈9min, 3帧≈27min, 7帧≈1.05h, 13帧≈1.95h, 27帧≈4.05h, 40帧≈6.00h
+# 前两档提供近期退化曲线，后四档对齐 1h/2h/4h/6h。
+MULTI_STEP_PREDICTIONS = [1, 3, 7, 13, 27, 40]
+# 各步长对应的小时数（仅用于标签显示，1 帧 ≈ 9 分钟）
+MULTI_STEP_HOURS = [0.15, 0.45, 1.05, 1.95, 4.05, 6.00]
+
+
+def step_label(step_frame=None, step_h=None):
+    """预测步长 → 可读标签（1 帧 ≈ 9 分钟）。
+
+    <1h 显示分钟（9min / 27min），>=1h 取整小时（对齐 1h/2h/4h/6h）。
+    传 step_frame（帧数）或 step_h（小时数）之一。
+    """
+    if step_h is None:
+        step_h = step_frame * 9.0 / 60.0
+    if step_h < 1.0:
+        return f"{int(round(step_h * 60))}min"
+    return f"{int(round(step_h))}h"
 # 评估口径与主项目 train.py 对齐：
 # 只遮挡窗口内最后一帧（预测前最新帧），对应 train.py 的 target_idx 语义
 TARGET_FRAME = INPUT_STEPS - 1
@@ -59,10 +88,29 @@ USE_CUE = True
 SEED = 42
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
-# 训练超参（与主项目config.py统一）
+# 训练超参（默认值；各深度方法见 METHOD_LR / TUNE_LR_GRID）
 EPOCHS = 100
 BATCH_SIZE = 4
 LR = 2e-4
+# 非精调深度基线的推荐学习率（精调方法 SAITS/HESS 走 TUNE_LR_GRID 网格）。
+# 原则：基线在相同 25d 数据集上用各自推荐 lr + 早停，不套统一参数。
+METHOD_LR = {
+    "brits": 1e-3,
+    "biconvlstm": 1e-3,
+    "cgan": 2e-4,
+    "dsaunet": 2e-4,
+    "gain": 2e-4,
+}
+# 核心对比基线（SAITS/HESS）lr 网格调优：每个 lr 独立训练 + 验证集早停，
+# 取验证集 MSE 最优的那组（在当前 25d 数据集上各自调到天花板，保证公平）。
+TUNE_LR_GRID = {
+    "saits": [1e-3, 5e-4, 2e-4, 1e-4],
+    "hess": [5e-4, 2e-4, 1e-4],
+}
+# 早停：连续 N 个 epoch 验证集补全 MSE 不降就停，并恢复 best
+EARLY_STOP_PATIENCE = 5
+# 早停用验证集窗口数（None=全量；限制可显著降低调优成本）
+VAL_EVAL_LIMIT = 100
 # 表格型时序方法（BRITS/SAITS）的局部补丁
 PATCH = 16
 PATCH_STRIDE = 8

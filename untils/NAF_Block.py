@@ -3,6 +3,25 @@ import torch.nn as nn
 import torch.nn.functional as F
 from untils.circular_pad import CircularWConv3d
 
+_USE_SIMPLEGATE = True
+
+
+def set_use_simplegate(enabled=True):
+    """设置 NAF 块 SimpleGate 门控开关。
+
+    True（默认）= SimpleGate 门控（x1 * x2），现有全部权重的口径；
+    False       = 去门控（x1 + x2），只用于 "w/o SimpleGate" 消融重训。
+    参数量不变、结构兼容；由 config.Config.__init__ 统一调用。
+    """
+    global _USE_SIMPLEGATE
+    _USE_SIMPLEGATE = bool(enabled)
+    return _USE_SIMPLEGATE
+
+
+def use_simplegate():
+    """当前是否使用 SimpleGate 门控。"""
+    return _USE_SIMPLEGATE
+
 
 class LayerNorm3d(nn.Module):
     def __init__(self, channels, eps=1e-6):
@@ -22,7 +41,10 @@ class LayerNorm3d(nn.Module):
 class SimpleGate3d(nn.Module):
     def forward(self, x):
         x1, x2 = x.chunk(2, dim=1)
-        return x1 * x2
+        if use_simplegate():
+            return x1 * x2
+        # "w/o SimpleGate" 消融：去掉乘法门控，两半直接相加（通道数不变、参数量不变）
+        return x1 + x2
 
 
 class PPIAzimuthConv3D(nn.Module):

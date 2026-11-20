@@ -240,7 +240,7 @@ def masked_prediction_mse_loss(pred, target, valid_mask):
 
 
 def compute_prediction_metrics(pred, target, valid_mask):
-    """计算预测的 MAE、RMSE、相关系数和 SSIM (C5: 补充指标)。
+    """计算预测的 MAE、RMSE、相关系数和 W-HFF (小波高频保真度)。
 
     参数：
         pred       : [B, Tout, 1, H, W]
@@ -248,7 +248,7 @@ def compute_prediction_metrics(pred, target, valid_mask):
         valid_mask : [B, Tout, 1, H, W]
 
     返回：
-        (mae, rmse, corr, ssim_val, valid_points) 元组。
+        (mae, rmse, corr, whff_val, valid_points) 元组。
     """
     if pred.dim() == 4:
         pred = pred.unsqueeze(2)
@@ -270,15 +270,15 @@ def compute_prediction_metrics(pred, target, valid_mask):
     # 相关系数 (Pearson Correlation Coefficient)
     corr = _compute_correlation(pred, target, mask)
 
-    # SSIM (Structural Similarity Index)
-    ssim_val = _compute_ssim(pred, target, mask)
+    # W-HFF (Wavelet High-Fidelity)
+    whff_val = _compute_whff(pred, target, mask)
 
-    # 有效像素点数 (D1: 报告有效评估像素占比)
+    # 有效像素点数
     valid_points = mask.sum().item()
     total_points = mask.numel()
     valid_ratio = valid_points / max(total_points, 1)
 
-    return mae, rmse, corr, ssim_val, valid_points, valid_ratio
+    return mae, rmse, corr, whff_val, valid_points, valid_ratio
 
 
 def _compute_correlation(pred, target, mask):
@@ -307,52 +307,44 @@ def _compute_correlation(pred, target, mask):
     return max(min(corr, 1.0), -1.0)
 
 
-def _compute_ssim(pred, target, mask, window_size=7):
-    """计算 SSIM（简化版，仅用于空间结构相似性评估）。
+def _compute_whff(pred, target, mask):
+    """Wavelet High-Fidelity: Haar DWT 高频子带误差。
 
-    改进：根据数据动态范围自动调整 C1、C2 参数，避免因数据范围不匹配导致SSIM偏低。
+    只统计 2x2 块四个像素全部落在有效 mask 内的子带系数。
+    pred/target/mask: [B, Tout, 1, H, W]。
     """
-    from torch.nn.functional import avg_pool2d
-
     mask_bool = mask > 0.5
     if not mask_bool.any():
         return 0.0
 
-    # 根据目标值的动态范围计算 C1、C2（标准 SSIM 公式）
-    # 原始公式：C1=(K1*L)^2, C2=(K2*L)^2，其中 L 是数据动态范围
-    # K1=0.01, K2=0.03 (标准常数)
-    data_range = (target[mask_bool].max() - target[mask_bool].min()).clamp(min=1.0).item()
-    C1 = (0.01 * data_range) ** 2
-    C2 = (0.03 * data_range) ** 2
+    # 对齐到偶数尺寸
+    H2 = pred.shape[3] // 2 * 2
+    W2 = pred.shape[4] // 2 * 2
+    p = pred[:, :, :, :H2, :W2]
+    t = target[:, :, :, :H2, :W2]
+    m = mask_bool[:, :, :, :H2, :W2]
 
-    pred_flat = pred.squeeze(2)  # [B, T, H, W] -> 如果是5维
-    target_flat = target.squeeze(2)
-    mask_flat = mask.squeeze(2)
+    a = p[:, :, :, 0::2, 0::2]; b = p[:, :, :, 0::2, 1::2]
+    c = p[:, :, :, 1::2, 0::2]; d = p[:, :, :, 1::2, 1::2]
+    at = t[:, :, :, 0::2, 0::2]; bt = t[:, :, :, 0::2, 1::2]
+    ct = t[:, :, :, 1::2, 0::2]; dt = t[:, :, :, 1::2, 1::2]
 
-    if pred_flat.dim() == 4:
-        B, T, H, W = pred_flat.shape
-        pred_flat = pred_flat.view(B * T, 1, H, W)
-        target_flat = target_flat.view(B * T, 1, H, W)
-        mask_flat = mask_flat.view(B * T, 1, H, W)
+    LH_p = (a - b + c - d) / 2.0
+    HL_p = (a + b - c - d) / 2.0
+    HH_p = (a - b - c + d) / 2.0
+    LH_t = (at - bt + ct - dt) / 2.0
+    HL_t = (at + bt - ct - dt) / 2.0
+    HH_t = (at - bt - ct + dt) / 2.0
 
-    mu_pred = avg_pool2d(pred_flat, window_size, stride=1, padding=window_size//2)
-    mu_target = avg_pool2d(target_flat, window_size, stride=1, padding=window_size//2)
+    ma = m[:, :, :, 0::2, 0::2]; mb = m[:, :, :, 0::2, 1::2]
+    mc = m[:, :, :, 1::2, 0::2]; md = m[:, :, :, 1::2, 1::2]
+    msub = ma & mb & mc & md
+    denom = msub.sum()
+    if denom < 1:
+        return 0.0
 
-    mu_pred_sq = mu_pred ** 2
-    mu_target_sq = mu_target ** 2
-    mu_pred_target = mu_pred * mu_target
-
-    sigma_pred_sq = avg_pool2d(pred_flat ** 2, window_size, stride=1, padding=window_size//2) - mu_pred_sq
-    sigma_target_sq = avg_pool2d(target_flat ** 2, window_size, stride=1, padding=window_size//2) - mu_target_sq
-    sigma_pred_target = avg_pool2d(pred_flat * target_flat, window_size, stride=1, padding=window_size//2) - mu_pred_target
-
-    ssim_map = ((2 * mu_pred_target + C1) * (2 * sigma_pred_target + C2)) / \
-               ((mu_pred_sq + mu_target_sq + C1) * (sigma_pred_sq + sigma_target_sq + C2))
-
-    mask_2d = (mask_flat > 0.5).float()
-    ssim_val = (ssim_map * mask_2d).sum() / mask_2d.sum().clamp_min(1.0)
-
-    return ssim_val.item()
+    err = ((LH_p - LH_t).abs() + (HL_p - HL_t).abs() + (HH_p - HH_t).abs())[msub]
+    return (err.sum() / denom).item()
 
 
 def extension_mae_loss(pred, target, valid_mask):

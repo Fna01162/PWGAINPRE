@@ -3,8 +3,8 @@
 
 加载主程序训练好的联合 checkpoint（joint_best.pth），用 compare 的固定扇区
 mask、同样的物理单位，产出与基线同一口径的两行：
-    表4-X：Ours 遮挡区补全 MAE/RMSE/SSIM
-    表4-Y：Ours 未来帧（1步）预测 MAE/RMSE/SSIM
+    表4-X：Ours 遮挡区补全 MAE/RMSE/W-HFF/CC
+    表4-Y：Ours 未来帧（1步）预测 MAE/RMSE/W-HFF/CC
 
 掩码（window_sector）、数据窗口、物理单位换算与基线完全一致，可直接对比。
 
@@ -32,11 +32,15 @@ from train import (
 )
 from common import cfg as ccfg
 from common import metrics
-from common.masks import window_sector, window_seed, window_structural
+from common.masks import (
+    window_sector, window_seed, window_structural, window_train_structural,
+)
 from untils.data import (
     SlidingWindowDataset, build_generator_inputs, crop_to,
 )
 from untils.refiner import apply_refiner
+from untils.pred_input import (select_pred_v_series, resolve_mode,
+                               resolve_ckpt_dir, adopt_ckpt_mode)
 from model import UNetGenerator
 from predictor import WindFieldPredictor
 from test_joint import build_refiner_from_checkpoint
@@ -53,6 +57,11 @@ def parse_args():
                    help="链路模式：C=补全固定 / D=联合训练（默认 D）")
     p.add_argument("--label", default=None,
                    help="追加到表里的方法名（默认按链路自动命名）")
+    p.add_argument("--mask", choices=["train", "compare"], default="train",
+                   help="遮挡生成器：train=主项目训练用结构楔(默认，与基线同口径) / "
+                        "compare=numpy 复现版(仅诊断用)")
+    p.add_argument("--ckpt", default=None,
+                   help="权重路径；默认按当前口径自动定位 <output_dir>[_vfill]/joint_best.pth")
     return p.parse_args()
 
 
@@ -69,20 +78,46 @@ def main():
     ccfg.set_seed()
     cfg = Config(chain_mode=args.chain)
     device = torch.device(cfg.device)
+
+    # [FIX] eval 端也按 wavelet 变量切目录，和训练端 isolate_output_dir 保持一致，
+    # 否则训练开了 PWGAIN_JOINT_WAVE 后 eval 会去不带 _wv 后缀的目录找 joint_best.pth。
+    from untils.joint_wavelet import resolve_wave, isolate_output_dir as isolate_wave_dir
+    cfg.joint_wavelet_weight, cfg.joint_wavelet_hf_only = resolve_wave(cfg)
+    isolate_wave_dir(cfg)
+
     label = args.label or ("Ours (补全固定)" if args.chain.upper() == "C"
                            else "Ours (联合训练)")
 
-    model_path = f"{cfg.output_dir}/joint_best.pth"
-    print(f"加载真实模型（链路 {cfg.chain_mode}）：{model_path}")
+    model_path = args.ckpt or os.path.join(resolve_ckpt_dir(cfg), "joint_best.pth")
+    if not os.path.exists(model_path):
+        last_path = os.path.join(resolve_ckpt_dir(cfg), "joint_last.pth")
+        if os.path.exists(last_path):
+            print("[warn] joint_best.pth 不存在（早停/冒烟未触发 best 保存），回退用 joint_last.pth")
+            model_path = last_path
+        else:
+            raise SystemExit(
+                f"[err] 找不到权重：{model_path}\n"
+                f"      当前预测器输入口径 = {resolve_mode(cfg)}。fill 口径的权重在 *_vfill 目录，\n"
+                f"      确认已按 fill 口径重训，或用 --ckpt 显式指定，别让它静默回落到旧权重。")
+    print(f"加载真实模型（链路 {cfg.chain_mode}，口径 {resolve_mode(cfg)}）：{model_path}")
     ckpt = torch.load(model_path, map_location=device, weights_only=False)
     norm = ckpt["normalizer"]
+    print(f"  [ckpt] 预测器输入口径 = {adopt_ckpt_mode(cfg, ckpt)}")
+    _ck_cfg = ckpt.get("cfg", {}) or {}
+    _ck_get = (lambda k, d: _ck_cfg.get(k, d) if isinstance(_ck_cfg, dict)
+               else getattr(_ck_cfg, k, d))
+    _use_naf = _ck_get("use_nafblock", True)
+    _use_axial = _ck_get("use_axial_w", True)
+    # 循环填充也要跟训练一致（消融 False 的权重不能按 True 推理）
+    from untils.circular_pad import set_circular_padding
+    set_circular_padding(_ck_get("use_circular_pad", cfg.use_circular_pad))
 
-    # G：8 通道（4 物理 + 4 掩码），输出 1 通道 V
+    # G：8 通道（4 物理 + 4 掩码），输出 1 通道 V；结构开关从 ckpt 内嵌 cfg 恢复
     G = UNetGenerator(cfg.phys_channels * 2, 1, cfg.base_filter,
-                      use_cue=True, use_nafblock=True,
-                      use_axial_w=True).to(device)
-    # P：按多步（5 步）构建以匹配权重，评估只取第 1 步
-    P = WindFieldPredictor(cfg.phys_channels + 2, cfg.hidden_channels,
+                      use_cue=True, use_nafblock=_use_naf,
+                      use_axial_w=_use_axial).to(device)
+    # P：只用风速通道 V；按多步（max multi_step）构建以匹配权重
+    P = WindFieldPredictor(1, cfg.hidden_channels,
                            cfg.num_layers, 3,
                            max(cfg.multi_step_predictions)).to(device)
     G.load_state_dict(ckpt["model"])
@@ -91,17 +126,24 @@ def main():
     R, rphys, rlev = build_refiner_from_checkpoint(ckpt, cfg, device)
 
     ds = SlidingWindowDataset(cfg.test_npy, normalizer=norm,
-                              input_steps=cfg.input_steps, pred_steps=1,
+                              input_steps=cfg.input_steps,
+                              pred_steps=max(cfg.multi_step_predictions),
                               phys_channels=cfg.phys_channels)
     if args.limit is not None:
         ds.length = min(ds.length, args.limit)
     loader = torch.utils.data.DataLoader(ds, batch_size=cfg.batch_size,
                                         shuffle=False, num_workers=0)
 
-    # 累积（物理单位）
-    comp = {"ae": 0.0, "se": 0.0, "ssim": []}
-    pred = {"ae": 0.0, "se": 0.0, "ssim": []}
-    ncomp = npred = 0
+    # 累积（物理单位）；用工厂函数各自新建，避免 dict() 浅拷贝让
+    # comp/pred 的 whff、cc 列表指向同一对象（否则两段 append 互相污染）
+    def _zero():
+        return {"ae": 0.0, "se": 0.0, "whff": [], "cc": [],
+                "mape_sum": 0.0, "mape_n": 0, "sum_t": 0.0, "sum_t2": 0.0}
+    comp = _zero()
+    # 多步预测：每个目标步长各自累加（1h/2h/4h/6h/8h/10h）
+    preds = {s: _zero() for s in cfg.multi_step_predictions}
+    npreds = {s: 0 for s in cfg.multi_step_predictions}
+    ncomp = 0
     win_idx = 0
 
     with torch.no_grad():
@@ -111,28 +153,26 @@ def main():
             B = hx.shape[0]; Tin = hx.shape[2]
             target_t = min(int(ccfg.TARGET_FRAME), Tin - 1)
 
-            # 结构楔掩码（与基线同一掩码、同一种子；只遮 target 帧）
+            # 结构楔掩码（只遮 target 帧）
             art_l = []
             for b in range(B):
-                vw = (hm * hr)[b, 0].cpu().numpy()
-                art_l.append(window_structural(
-                    vw, args.rate,
-                    window_seed(args.split, args.rate, win_idx + b),
-                    target_t))
+                seed = window_seed(args.split, args.rate, win_idx + b)
+                if args.mask == "train":
+                    art_l.append(window_train_structural(
+                        (hm * hr)[b, 0].cpu().numpy(), args.rate, seed,
+                        target_t))
+                else:
+                    vw = (hm * hr)[b, 0].cpu().numpy()
+                    art_l.append(window_structural(vw, args.rate, seed, target_t))
             win_idx += B
             art = torch.tensor(np.stack(art_l), device=device)   # [B,Tin,H,W]
             art5 = art[:, None].repeat(1, cfg.phys_channels, 1, 1, 1)
 
             valid_h = hm * hr
-            # ---- 只对 target 帧打人工结构缺失（train.py validate 口径）----
+            # ---- [方案A] 所有帧打人工结构缺失（与 train_joint / test_joint 同口径）----
             given_all = hm * (1 - art5)
-            xin = hx.clone()
-            xin[:, :, target_t:target_t + 1] = (
-                hx[:, :, target_t:target_t + 1]
-                * given_all[:, :, target_t:target_t + 1])
-            min_ = hm.clone()
-            min_[:, :, target_t:target_t + 1] = (
-                given_all[:, :, target_t:target_t + 1])
+            xin = hx * given_all
+            min_ = hm * (1 - art5)
             z = torch.zeros_like(xin)
             cue, em = make_training_cue(xin, min_, hr, hm, target_t)
             if not cfg.use_cue:
@@ -143,16 +183,17 @@ def main():
             # ---- G 整帧前向（与预训练 time_steps=10 一致）----
             vcomp = G(xb, em)  # [B, 1, Tin, H, W]
 
-            # ---- Refiner 只 refine target 帧（与官方 test_joint 一致）----
+            # ---- [方案A] Refiner 逐帧 refine（每帧都有人工缺失）----
             if R is not None:
-                v_t = vcomp[:, :, target_t]                # [B,1,H,W] 4D
-                x_t = hx[:, :, target_t:target_t + 1]      # [B,4,1,H,W] 5D
-                g_t = hm[:, :, target_t]                   # [B,4,H,W]
-                r_t = hr[:, :, target_t]                   # [B,4,H,W]
-                v_t2 = valid_h[:, :, target_t]             # [B,4,H,W]
-                v_refined = apply_refiner(
-                    R, v_t, x_t, g_t, r_t, v_t2, cfg, device)
-                vcomp[:, :, target_t:target_t + 1] = v_refined.unsqueeze(2)
+                for _t in range(Tin):
+                    v_t = vcomp[:, :, _t]                # [B,1,H,W] 4D
+                    x_t = hx[:, :, _t:_t + 1]            # [B,4,1,H,W] 5D
+                    g_t = hm[:, :, _t]                   # [B,4,H,W]
+                    r_t = hr[:, :, _t]                   # [B,4,H,W]
+                    v_t2 = valid_h[:, :, _t]             # [B,4,H,W]
+                    v_refined = apply_refiner(
+                        R, v_t, x_t, g_t, r_t, v_t2, cfg, device)
+                    vcomp[:, :, _t:_t + 1] = v_refined.unsqueeze(2)
 
             # ===== 表4-X：补全（物理单位）=====
             cp = to_physical(crop_to(vcomp)[:, 0], norm)
@@ -162,59 +203,104 @@ def main():
             ct = ct.reshape(-1, *ct.shape[-2:])
             cmask = cmask.reshape(-1, *cmask.shape[-2:])
             m = cmask > 0.5
-            comp["ae"] += np.abs(cp - ct)[m].sum()
-            comp["se"] += ((cp - ct) ** 2)[m].sum()
-            comp["ssim"].append(metrics.all_metrics(cp, ct, cmask)["SSIM"])
+            _p = cp[m].astype(np.float64)
+            _t = ct[m].astype(np.float64)
+            _d = _p - _t
+            comp["ae"] += float(np.abs(_d).sum())
+            comp["se"] += float((_d ** 2).sum())
+            _mm = metrics.all_metrics(cp, ct, cmask)
+            comp["whff"].append(_mm["W-HFF"])
+            comp["cc"].append(_mm["CC"])
+            _safe = np.abs(_t) > 1e-6
+            if _safe.any():
+                comp["mape_sum"] += float(np.sum(np.abs(_d[_safe]) / np.abs(_t[_safe])))
+                comp["mape_n"] += int(_safe.sum())
+            comp["sum_t"] += float(_t.sum())
+            comp["sum_t2"] += float((_t ** 2).sum())
             ncomp += m.sum()
 
-            # ===== 表4-Y：未来 1 步预测（端到端）=====
-            feats = hx[:, 1:cfg.phys_channels]
-            pin = torch.cat([vcomp, feats, hm[:, 0:1], hr[:, 0:1]], dim=1)
-            out = P(pin.permute(0, 2, 1, 3, 4))[:, 0:1]
+            # ===== 表4-Y：未来多步预测（端到端，只用风速通道 V）=====
+            pred_v = select_pred_v_series(vcomp, hx, art, resolve_mode(cfg))
+            pin = pred_v  # [B, 1, Tin, H, W]
+            out = P(pin.permute(0, 2, 1, 3, 4))  # [B, Tout, 1, H, W]
 
-            pp = to_physical(crop_to(out)[:, 0, 0], norm)
-            tt = to_physical(crop_to(fx[:, 0:1])[:, 0, 0], norm)
-            vv = crop_to((fm * fr)[:, 0:1])[:, 0, 0].cpu().numpy()
-            mv = vv > 0.5
-            pred["ae"] += np.abs(pp - tt)[mv].sum()
-            pred["se"] += ((pp - tt) ** 2)[mv].sum()
-            pred["ssim"].append(metrics.all_metrics(pp, tt, vv)["SSIM"])
-            npred += mv.sum()
+            for s in cfg.multi_step_predictions:
+                if s > out.shape[1] or s > fx.shape[2]:
+                    continue
+                pp = to_physical(crop_to(out[:, s - 1:s])[:, 0, 0], norm)
+                tt = to_physical(crop_to(fx[:, 0:1, s - 1:s])[:, 0, 0], norm)
+                vv = crop_to((fm * fr)[:, 0:1, s - 1:s])[:, 0, 0].cpu().numpy()
+                mv = vv > 0.5
+                _pp = pp[mv].astype(np.float64)
+                _tt = tt[mv].astype(np.float64)
+                _dd = _pp - _tt
+                acc = preds[s]
+                acc["ae"] += float(np.abs(_dd).sum())
+                acc["se"] += float((_dd ** 2).sum())
+                _mm = metrics.all_metrics(pp, tt, vv)
+                acc["whff"].append(_mm["W-HFF"])
+                acc["cc"].append(_mm["CC"])
+                _safe = np.abs(_tt) > 1e-6
+                if _safe.any():
+                    acc["mape_sum"] += float(np.sum(np.abs(_dd[_safe]) / np.abs(_tt[_safe])))
+                    acc["mape_n"] += int(_safe.sum())
+                acc["sum_t"] += float(_tt.sum())
+                acc["sum_t2"] += float((_tt ** 2).sum())
+                npreds[s] += int(mv.sum())
 
     def finish(acc, n):
-        s = [v for v in acc["ssim"] if not np.isnan(v)]
+        n = max(n, 1)
+        s = [v for v in acc["whff"] if not np.isnan(v)]
+        c = [v for v in acc["cc"] if not np.isnan(v)]
+        ss_tot = acc["sum_t2"] - acc["sum_t"] ** 2 / n
+        r2 = 1.0 - acc["se"] / ss_tot if ss_tot > 1e-12 else float("nan")
+        mape = (100.0 * acc["mape_sum"] / acc["mape_n"]
+                if acc["mape_n"] else float("nan"))
         return {
-            "MAE": acc["ae"] / max(n, 1),
-            "RMSE": np.sqrt(acc["se"] / max(n, 1)),
-            "SSIM": float(np.mean(s)) if s else float("nan"),
+            "MAE": acc["ae"] / n,
+            "RMSE": np.sqrt(acc["se"] / n),
+            "MAPE(%)": mape,
+            "R2": r2,
+            "W-HFF": float(np.mean(s)) if s else float("nan"),
+            "CC": float(np.mean(c)) if c else float("nan"),
         }
 
     crow = finish(comp, ncomp)
-    prow = finish(pred, npred)
+    prows = {s: finish(preds[s], npreds[s]) for s in preds}
 
     print("\n" + "=" * 60)
-    print(f"Ours（{int(args.rate*100)}% 固定扇区，{win_idx} 窗口）")
+    print(f"Ours（{int(args.rate*100)}% 扇区 / mask={args.mask}，{win_idx} 窗口）")
     print("=" * 60)
     print(f"表4-X 补全：MAE={crow['MAE']:.4f} RMSE={crow['RMSE']:.4f} "
-          f"SSIM={crow['SSIM']:.4f}")
-    print(f"表4-Y 预测：MAE={prow['MAE']:.4f} RMSE={prow['RMSE']:.4f} "
-          f"SSIM={prow['SSIM']:.4f}")
+          f"MAPE={crow['MAPE(%)']:.2f}% R2={crow['R2']:.4f} "
+          f"W-HFF={crow['W-HFF']:.4f} CC={crow['CC']:.4f}")
+    for s, prow in prows.items():
+        label = ccfg.step_label(step_frame=s)
+        print(f"表4-Y 预测 {label}：MAE={prow['MAE']:.4f} RMSE={prow['RMSE']:.4f} "
+              f"MAPE={prow['MAPE(%)']:.2f}% R2={prow['R2']:.4f} "
+              f"W-HFF={prow['W-HFF']:.4f} CC={prow['CC']:.4f}")
 
     # 独立 CSV（始终写）
     standalone = ccfg.OUT_DIR / \
         f"ours_real_{args.split}_{int(args.rate*100)}.csv"
     with open(standalone, "w", newline="", encoding="utf-8-sig") as f:
         w = csv.writer(f)
-        w.writerow(["表", "MAE", "RMSE", "SSIM"])
-        w.writerow(["表4-X 补全", round(crow["MAE"], 4),
-                    round(crow["RMSE"], 4), round(crow["SSIM"], 4)])
-        w.writerow(["表4-Y 预测", round(prow["MAE"], 4),
-                    round(prow["RMSE"], 4), round(prow["SSIM"], 4)])
+        w.writerow(["表", "预测步长", "MAE", "RMSE", "MAPE(%)", "R2", "W-HFF", "CC"])
+        w.writerow(["表4-X 补全", "-", round(crow["MAE"], 4),
+                    round(crow["RMSE"], 4), round(crow["MAPE(%)"], 4),
+                    round(crow["R2"], 4), round(crow["W-HFF"], 4),
+                    round(crow["CC"], 4)])
+        for s, prow in prows.items():
+            w.writerow(["表4-Y 预测", ccfg.step_label(step_frame=s),
+                        round(prow["MAE"], 4),
+                        round(prow["RMSE"], 4), round(prow["MAPE(%)"], 4),
+                        round(prow["R2"], 4), round(prow["W-HFF"], 4),
+                        round(prow["CC"], 4)])
     print(f"\n独立结果：{standalone}")
 
     # 追加到基线表（若存在）
     if not args.no_append:
-        _append_rows(args, crow, prow, label)
+        _append_rows(args, crow, prows, label)
 
 
 def _read_csv(path):
@@ -224,7 +310,7 @@ def _read_csv(path):
     return rows, list(fieldnames)
 
 
-def _append_rows(args, crow, prow, label):
+def _append_rows(args, crow, prows, label):
     rate = int(args.rate * 100)
     t4x = ccfg.OUT_DIR / f"table4X_completion_{args.split}_{rate}.csv"
     t4y = ccfg.OUT_DIR / f"table4Y_downstream_{args.split}_{rate}.csv"
@@ -232,12 +318,18 @@ def _append_rows(args, crow, prow, label):
     if t4x.exists():
         rows, fn = _read_csv(t4x)
         rows = [r for r in rows if r.get("补全方法") != label]
-        rows.append({
+        row = {
             "补全方法": label, "遮挡率": args.rate,
             "MAE": round(crow["MAE"], 4),
             "RMSE": round(crow["RMSE"], 4),
-            "SSIM": round(crow["SSIM"], 4),
-        })
+            "MAPE(%)": round(crow["MAPE(%)"], 4),
+            "R2": round(crow["R2"], 4),
+            "W-HFF": round(crow["W-HFF"], 4),
+            "CC": round(crow["CC"], 4),
+        }
+        # 只写基线表实际存在的列，兼容旧表头（无 MAPE/R2）
+        row = {k: v for k, v in row.items() if k in fn}
+        rows.append(row)
         with open(t4x, "w", newline="", encoding="utf-8-sig") as f:
             w = csv.DictWriter(f, fieldnames=fn)
             w.writeheader(); w.writerows(rows)
@@ -247,16 +339,25 @@ def _append_rows(args, crow, prow, label):
 
     if t4y.exists():
         rows, fn = _read_csv(t4y)
+        # 多步：每个目标步长一行，去掉本方法旧行后按步长追加
         rows = [r for r in rows if r.get("补全方法") != label]
-        row = {
-            "补全方法": label, "遮挡率": args.rate,
-            "MAE": round(prow["MAE"], 4),
-            "RMSE": round(prow["RMSE"], 4),
-            "SSIM": round(prow["SSIM"], 4),
-        }
-        if "下游预测器" in fn:
-            row["下游预测器"] = "ConvLSTM"
-        rows.append(row)
+        for s, prow in prows.items():
+            row = {
+                "补全方法": label, "遮挡率": args.rate,
+                "MAE": round(prow["MAE"], 4),
+                "RMSE": round(prow["RMSE"], 4),
+                "MAPE(%)": round(prow["MAPE(%)"], 4),
+                "R2": round(prow["R2"], 4),
+                "W-HFF": round(prow["W-HFF"], 4),
+                "CC": round(prow["CC"], 4),
+            }
+            if "下游预测器" in fn:
+                row["下游预测器"] = "ConvLSTM"
+            if "预测步长" in fn:
+                row["预测步长"] = ccfg.step_label(step_frame=s)
+            # 只写基线表实际存在的列，兼容旧表头（无 MAPE/R2）
+            row = {k: v for k, v in row.items() if k in fn}
+            rows.append(row)
         with open(t4y, "w", newline="", encoding="utf-8-sig") as f:
             w = csv.DictWriter(f, fieldnames=fn)
             w.writeheader(); w.writerows(rows)

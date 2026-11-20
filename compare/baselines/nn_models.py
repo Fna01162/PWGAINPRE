@@ -410,8 +410,8 @@ class CondPatchDisc(nn.Module):
 # ============================ 下游预测器（所有方法共用） ============================
 
 def build_predictor():
-    """统一的下游 ConvLSTM 预测器：输入 4 物理通道，输出未来 V。"""
+    """统一的下游 ConvLSTM 预测器：只用风速通道 V（1 通道），输出未来 V。"""
     from predictor import WindFieldPredictor
     from common import cfg
     return WindFieldPredictor(
-        cfg.PHYS_CHANNELS, cfg.HIDDEN_CHANNELS, 2, 3, cfg.PRED_STEPS)
+        1, cfg.HIDDEN_CHANNELS, 2, 3, cfg.PRED_STEPS)

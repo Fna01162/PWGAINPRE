@@ -5,10 +5,12 @@ import numpy as np
 from tqdm import tqdm
 
 from config import Config
+from untils.circular_pad import set_circular_padding
 from untils.data import SlidingWindowDataset, build_generator_inputs
 from model import UNetGenerator
 from predictor import WindFieldPredictor
 from untils.losses import masked_prediction_loss, compute_prediction_metrics
+from untils.pred_input import select_pred_v_series, resolve_mode
 
 
 def assemble_predictor_input(
@@ -16,7 +18,8 @@ def assemble_predictor_input(
         history_x: torch.Tensor,
         history_m: torch.Tensor,
         history_r: torch.Tensor,
-        cfg: Config
+        cfg: Config,
+        art_mask: torch.Tensor = None
 ) -> torch.Tensor:
     """
     组装预测网络 P 的输入特征。
@@ -29,16 +32,24 @@ def assemble_predictor_input(
         history_m: 历史数据的观测掩码，Shape [B, C, Tin, H, W]
         history_r: 历史数据的可靠性掩码，Shape [B, C, Tin, H, W]
         cfg: 全局配置对象
+        art_mask: 人工缺失掩码 [B, Tin, H, W] 或 [B, 1, Tin, H, W]；
+            为空时按"观测掩码缺测处"视作孔（见 untils/pred_input.py）
 
     Returns:
         转换布局后的预测器输入张量，Shape [B, Tin, Channels, H, W]
     """
+    # V 序列口径：recon = 补全整窗直出；fill = 只把孔换成补全值，其余保持观测
+    if art_mask is None:
+        art_mask = (1.0 - history_m[:, 0]).clamp(0.0, 1.0)
+    v_series = select_pred_v_series(v_completed, history_x, art_mask,
+                                    resolve_mode(cfg))
+
     # 提取物理特征通道 (忽略未补全的 V 通道 0) -> Shape: [B, 3, Tin, H, W]
     features = history_x[:, 1:cfg.phys_channels, :, :, :]
 
     # 拼接: v_comp(1) + features(3) + obs_mask(1) + rel_mask(1) = 6 个通道
     pred_in = torch.cat([
-        v_completed,
+        v_series,
         features,
         history_m[:, 0:1, :, :, :],
         history_r[:, 0:1, :, :, :]
@@ -67,13 +78,13 @@ def evaluate_prediction(
         device: 计算设备
 
     Returns:
-        dict: 包含 MAE, RMSE, Corr, SSIM 等指标的字典
+        dict: 包含 MAE, RMSE, Corr, W-HFF 等指标的字典
     """
     model_G.eval()
     model_P.eval()
 
     all_metrics = {
-        'mae': [], 'rmse': [], 'corr': [], 'ssim': [], 'valid_ratio': []
+        'mae': [], 'rmse': [], 'corr': [], 'whff': [], 'valid_ratio': []
     }
     total_samples = 0
 
@@ -101,14 +112,14 @@ def evaluate_prediction(
             tgt = fx[:, 0:1, :, :, :].permute(0, 2, 1, 3, 4)
             valid_mask_f = (fm * fr)[:, 0:1, :, :, :].permute(0, 2, 1, 3, 4)
 
-            mae, rmse, corr, ssim_val, valid_pts, valid_ratio = compute_prediction_metrics(
+            mae, rmse, corr, whff_val, valid_pts, valid_ratio = compute_prediction_metrics(
                 out_pred, tgt, valid_mask_f
             )
 
             all_metrics['mae'].append(mae * B)
             all_metrics['rmse'].append(rmse * B)
             all_metrics['corr'].append(corr * B)
-            all_metrics['ssim'].append(ssim_val * B)
+            all_metrics['whff'].append(whff_val * B)
             all_metrics['valid_ratio'].append(valid_ratio * B)
             total_samples += B
 
@@ -134,6 +145,15 @@ def test_main() -> None:
     print(f"[Info] Loading checkpoint from {cfg.model_path}")
     ckpt = torch.load(cfg.model_path, map_location=device)
     norm = ckpt['normalizer']
+
+    # 循环填充必须跟训练时一致：老 ckpt 没有这个字段（等价于 True）不用说，
+    # 但消融用的 False 权重如果按 True 推理，W 边界口径就错了，指标会失真。
+    _ck_cfg = ckpt.get("cfg", {}) or {}
+    _use_circ = (_ck_cfg.get("use_circular_pad", cfg.use_circular_pad)
+                 if isinstance(_ck_cfg, dict)
+                 else getattr(_ck_cfg, "use_circular_pad", cfg.use_circular_pad))
+    set_circular_padding(_use_circ)
+    print(f"[Info] circular padding = {_use_circ}")
 
     # ==========================================
     # 实例化数据集 (Dataset & DataLoader)
@@ -178,7 +198,7 @@ def test_main() -> None:
     print(f" > MAE:          {test_metrics['mae']:.6f}")
     print(f" > RMSE:         {test_metrics['rmse']:.6f}")
     print(f" > Correlation:  {test_metrics['corr']:.6f}  (↑ 越高越好)")
-    print(f" > SSIM:         {test_metrics['ssim']:.6f}  (↑ 越高越好)")
+    print(f" > W-HFF:        {test_metrics['whff']:.6f}  (↓ 越低越好)")
     print(f" > Valid Pixels: {test_metrics['valid_ratio']*100:.2f}%  (D1: 有效评估区域占比)")
     print("=" * 70)
 

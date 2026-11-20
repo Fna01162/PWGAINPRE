@@ -29,23 +29,46 @@ def _cache_path(method, split, rate, limit):
         f"completed_{method}_{split}_{int(rate*100)}{suffix}.npy")
 
 
-def _train_model(method, train_windows, epochs, rate):
+def _train_single(method, train_windows, val_windows, epochs, lr):
+    """按单一 lr 训练一个深度方法，返回 model（GAN 之外的普通 nn.Module）。"""
     if method in PATCH:
-        model = nn_trainer.train_patch(method, train_windows, epochs)
-        torch.save(model.state_dict(), _ckpt_path(method, rate))
-        return model
+        return nn_trainer.train_patch(method, train_windows, epochs,
+                                      val_windows=val_windows, lr=lr)
     if method in GRID_TEMPORAL:
-        model = nn_trainer.train_grid(method, train_windows, epochs)
-        torch.save(model.state_dict(), _ckpt_path(method, rate))
-        return model
+        return nn_trainer.train_grid(method, train_windows, epochs,
+                                     val_windows=val_windows, lr=lr)
     if method in GRID_FRAME:
-        model = nn_trainer.train_frame_grid(method, train_windows, epochs)
-        torch.save(model.state_dict(), _ckpt_path(method, rate))
-        return model
+        return nn_trainer.train_frame_grid(method, train_windows, epochs,
+                                           val_windows=val_windows, lr=lr)
+    raise ValueError(f"unknown deep method: {method}")
+
+
+def _train_model(method, train_windows, val_windows, epochs, rate):
+    # GAIN 的 GAN 训练结构不同，暂不接早停 / lr 网格（保持原训练逻辑）
     if method == "gain":
         bundle = gain.train_gain(train_windows, epochs)
         torch.save({"G": bundle["G"].state_dict()}, _ckpt_path(method, rate))
         return {"G": bundle["G"]}
+
+    # 核心对比基线（SAITS/HESS）：lr 网格调优，验证集 MSE 选最优
+    if method in cfg.TUNE_LR_GRID:
+        best_lr, best_val, best_model = None, float("inf"), None
+        for lr in cfg.TUNE_LR_GRID[method]:
+            model = _train_single(method, train_windows, val_windows, epochs, lr)
+            model.eval()
+            val = nn_trainer._val_mse(model, method, val_windows, cfg.DEVICE)
+            print(f"  [tune {method}] lr={lr:g} val_mse={val:.5f}")
+            if val < best_val:
+                best_val, best_lr, best_model = val, lr, model
+        torch.save(best_model.state_dict(), _ckpt_path(method, rate))
+        print(f"  [tune {method}] 最优 lr={best_lr:g} val_mse={best_val:.5f}")
+        return best_model
+
+    # 其余深度方法：单一推荐 lr + 验证集早停
+    lr = cfg.METHOD_LR.get(method, cfg.LR)
+    model = _train_single(method, train_windows, val_windows, epochs, lr)
+    torch.save(model.state_dict(), _ckpt_path(method, rate))
+    return model
 
 
 def _load_model(method, rate, device=cfg.DEVICE):
@@ -79,10 +102,10 @@ def _load_model(method, rate, device=cfg.DEVICE):
         return {"G": g.to(device).eval()}
 
 
-def _get_model(method, train_windows, epochs, rate):
-    if _ckpt_path(method, rate).exists():
-        return _load_model(method, rate)
-    return _train_model(method, train_windows, epochs, rate)
+def _get_model(method, train_windows, val_windows, epochs, ckpt_rate):
+    if _ckpt_path(method, ckpt_rate).exists():
+        return _load_model(method, ckpt_rate)
+    return _train_model(method, train_windows, val_windows, epochs, ckpt_rate)
 
 
 def _infer(method, model, win):
@@ -106,8 +129,16 @@ def _classic_run(method, win):
 
 def completed_v(method, split, rate=cfg.MAIN_RATE,
                  epochs=cfg.EPOCHS, limit=None, train_limit=None,
-                 force=False):
-    """返回补全后的 V [N,Tin,H,W]（归一化）。"""
+                 force=False, ckpt_rate=None):
+    """返回补全后的 V [N,Tin,H,W]（归一化）。
+
+    rate       : 评估遮挡率（掩码率）
+    ckpt_rate  : 加载的模型权重训练遮挡率，默认跟随 rate（训练=评估分布）；
+                 缺失率扫描固定用主场景权重时传 ckpt_rate=cfg.MAIN_RATE，
+                 此时只换评估掩码、不重新训练。
+    """
+    if ckpt_rate is None:
+        ckpt_rate = rate
     cache = _cache_path(method, split, rate, limit)
     if cache.exists() and not force:
         return np.load(cache)
@@ -117,8 +148,9 @@ def completed_v(method, split, rate=cfg.MAIN_RATE,
         comp = [_classic_run(method, w) for w in windows]
     else:
         tl = train_limit if train_limit is not None else limit
-        train_windows = build_windows("train", rate, tl)
-        model = _get_model(method, train_windows, epochs, rate)
+        train_windows = build_windows("train", ckpt_rate, tl)
+        val_windows = build_windows("val", ckpt_rate, cfg.VAL_EVAL_LIMIT)
+        model = _get_model(method, train_windows, val_windows, epochs, ckpt_rate)
         comp = [_infer(method, model, w) for w in windows]
 
     arr = np.stack(comp).astype(np.float32)

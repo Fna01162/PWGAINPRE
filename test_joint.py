@@ -25,11 +25,17 @@ import numpy as np
 from tqdm import tqdm
 
 from config import Config
-from untils.data import SlidingWindowDataset, build_generator_inputs, crop_to, generate_pure_structural_missing_mask
+from untils.circular_pad import set_circular_padding
+from untils.data import (
+    SlidingWindowDataset, build_generator_inputs, crop_to,
+    generate_pure_structural_missing_mask, structural_mask_seed,
+    generate_v2d_structural_missing_mask, BAD_RAYS, PAD_LEFT,
+)
 from model import UNetGenerator
 from predictor import WindFieldPredictor
 from untils.losses import compute_prediction_metrics
 from untils.refiner import ResidualRefiner, apply_refiner
+from untils.pred_input import select_pred_v_series, resolve_mode, adopt_ckpt_mode
 from untils.wavelet import wavelet_feature_channels
 from train import make_training_cue, build_contextual_fusion
 
@@ -102,22 +108,38 @@ def azimuth_linear_interpolation(v_in, missing_mask):
     return v_out
 
 
-def generate_fixed_test_mask(test_loader, cfg, device):
-    """[口径对齐 train.py] 结构楔固定测试mask（只遮 target 帧），确保可复现"""
+def generate_fixed_test_mask(test_loader, cfg, device, split="test"):
+    """V2d 结构掩码（方案A：同一扇区打满所有帧），复用 untils.data 的统一实现。
+
+    与 train_joint 的训练掩码、compare 的对比方法掩码、vis 的可视化掩码
+    完全同源（同一函数、同一 seed 公式）；允许区域 = 窗口内所有帧都有效的射线。
+    """
     all_masks = []
+    win_idx = 0
     for hx, hm, hr, fx, fm, fr in test_loader:
-        hx, hm, hr = hx.to(device), hm.to(device), hr.to(device)
+        # 全在 CPU 上算掩码，不搬 GPU（搬上去再被 .cpu().numpy() 拉回来纯浪费显存，训练后碎片会 OOM）
         B, C, Tin, H, W = hx.shape
-        target_t = Tin - 1
         valid_mask_h = hm * hr
+        # 坏射线列（占位无真值）不作为补全目标；此处掩码在坏射线清零之前预生成，
+        # 必须手动排除，否则会在坏射线列挖孔、把 V=0 占位当补全真值。
+        for ray in BAD_RAYS:
+            j = int(ray) + PAD_LEFT
+            if 0 <= j < W:
+                valid_mask_h[:, :, :, :, j] = 0.0
 
         batch_masks = []
         for b in range(B):
-            ve = valid_mask_h[b, 0:1, target_t]  # [1,H,W]
-            art_t, _r = generate_pure_structural_missing_mask(
-                1, H, W, device, cfg.drop_prob, cfg=cfg, valid_mask=ve)
-            art_t = (art_t * ve)[0, 0].cpu().numpy()  # [H,W] target 帧遮挡
-            batch_masks.append(art_t)
+            allowed = torch.all(valid_mask_h[b, 0] > 0.5, dim=0).float()  # [H,W] 所有帧有效
+            allowed = allowed[None, None]                                 # [1,1,H,W]
+            seed = structural_mask_seed(
+                split, cfg.drop_prob, win_idx + b,
+                getattr(cfg, "random_seed", 42))
+            art_t, _r = generate_v2d_structural_missing_mask(
+                1, H, W, "cpu", cfg.drop_prob,
+                seed=int(seed), valid_mask=allowed)
+            art_t = (art_t * allowed)[0, 0].numpy()
+            batch_masks.append(np.asarray(art_t))
+        win_idx += B
 
         batch_masks_np = np.stack(batch_masks)
         all_masks.append(batch_masks_np)
@@ -127,12 +149,12 @@ def generate_fixed_test_mask(test_loader, cfg, device):
     return torch.from_numpy(full_masks).float()
 
 
-def evaluate_on_test(G, P, R, refiner_phys_channels, refiner_n_wavelet_levels, test_loader, norm, cfg, device, chain_mode="D", is_oracle=False):
+def evaluate_on_test(G, P, R, refiner_phys_channels, refiner_n_wavelet_levels, test_loader, norm, cfg, device, chain_mode="D", is_oracle=False, return_completion=False, split="test"):
     """在测试集上评估模型，使用预生成的固定mask确保可复现性 (A4)
 
     改进：
     - C4: 支持多步预测 [1, 3, 5]
-    - C5: 计算完整指标 (MAE, RMSE, Corr, SSIM)
+    - C5: 计算完整指标 (MAE, RMSE, Corr, W-HFF)
     - D1: 报告有效像素占比
     - C6: 支持 Oracle 上界模式
     - [FIX] 添加 R, refiner_phys_channels, refiner_n_wavelet_levels 参数用于 Refiner 兼容性处理
@@ -143,41 +165,49 @@ def evaluate_on_test(G, P, R, refiner_phys_channels, refiner_n_wavelet_levels, t
 
     # A4: 预生成固定测试mask
     print(f"🔧 Pre-generating fixed test masks for reproducibility... {'(Oracle Mode)' if is_oracle else ''}")
-    fixed_masks = generate_fixed_test_mask(test_loader, cfg, device)
+    fixed_masks = generate_fixed_test_mask(test_loader, cfg, device, split=split)
     mask_idx = 0
 
     # C4: 多步预测结果存储
-    multi_step_results = {step: {'mae': [], 'rmse': [], 'corr': [], 'ssim': [], 'valid_ratio': []}
+    multi_step_results = {step: {'mae': [], 'rmse': [], 'corr': [], 'whff': [],
+                                 'valid_ratio': [], 'valid_pts': [], 'total_pts': []}
                           for step in cfg.multi_step_predictions}
 
     total_samples = 0
+    comp_ae = 0.0
+    comp_n = 0
 
     with torch.no_grad():
         for hx, hm, hr, fx, fm, fr in tqdm(test_loader, desc=f"Testing [{chain_mode}{'-Oracle' if is_oracle else ''}]"):
             hx, hm, hr = hx.to(device), hm.to(device), hr.to(device)
             fx, fm, fr = fx.to(device), fm.to(device), fr.to(device)
 
+            # [口径对齐 train_joint] 坏射线在评估时同样当缺失：训练把 73/74/75 列
+            # 的 V 清零、掩码清零，推理若不清零，hm=1 但 V=0 占位会形成 OOD 红色竖带，
+            # 并被算进补全/预测指标（与训练分布不一致）。
+            for ray in BAD_RAYS:
+                j = int(ray) + PAD_LEFT
+                if 0 <= j < hx.shape[-1]:
+                    hx[:, 0, :, :, j] = 0.0
+                    hm[:, :, :, :, j] = 0.0
+                    hr[:, :, :, :, j] = 0.0
+                    fx[:, 0, :, :, j] = 0.0
+                    fm[:, :, :, :, j] = 0.0
+                    fr[:, :, :, :, j] = 0.0
+
             B, C, Tin, H, W = hx.shape
 
-            # 使用预生成的固定mask（只遮 target 帧）
+            # 使用预生成的固定mask（方案A：同一扇区打满所有 Tin 帧）
             target_t = Tin - 1
-            art_mask = fixed_masks[mask_idx:mask_idx+B].to(device)  # [B,H,W]
-            art_mask = art_mask.unsqueeze(1).unsqueeze(1)  # [B,1,1,H,W]
-            art_full = torch.zeros(B, C, Tin, H, W, device=device)
-            art_full[:, :, target_t:target_t + 1] = art_mask
-            art_mask = art_full
+            art_frame = fixed_masks[mask_idx:mask_idx+B].to(device)  # [B,H,W]
+            art_mask = art_frame.unsqueeze(1).unsqueeze(2).expand(B, C, Tin, H, W)
             mask_idx += B
 
             valid_mask_h = hm * hr
-            # 只对 target 帧打人工缺失 + cue 填充（评估口径：无噪声）
+            # 所有帧打人工缺失 + cue 填充（评估口径：无噪声）
             given_all = hm * (1 - art_mask)
-            xin = hx.clone()
-            xin[:, :, target_t:target_t + 1] = (
-                hx[:, :, target_t:target_t + 1]
-                * given_all[:, :, target_t:target_t + 1])
-            min_ = hm.clone()
-            min_[:, :, target_t:target_t + 1] = (
-                given_all[:, :, target_t:target_t + 1])
+            xin = hx * given_all
+            min_ = hm * (1 - art_mask)
             z = torch.zeros_like(xin)
             cue, em = make_training_cue(xin, min_, hr, hm, target_t)
             if not getattr(cfg, "use_cue", True):
@@ -198,7 +228,7 @@ def evaluate_on_test(G, P, R, refiner_phys_channels, refiner_n_wavelet_levels, t
                 # C/D链路：GAIN 整帧补全（与预训练 time_steps=10 一致）
                 v_completed = G(xb, em)  # [B, 1, Tin, H, W]
 
-                # [口径对齐] Refiner 只 refine target 帧（其余帧无人工缺失）
+                # [方案A] Refiner 逐帧 refine（每帧都有人工缺失，与单帧口径一致）
                 if R is not None:
                     # [向下兼容] 准备 Refiner 专用的 cfg（可能需要降维/调整小波层数）
                     needs_override = (refiner_phys_channels != cfg.phys_channels or
@@ -210,31 +240,35 @@ def evaluate_on_test(G, P, R, refiner_phys_channels, refiner_n_wavelet_levels, t
                     else:
                         refiner_cfg = cfg
 
-                    v_t = v_completed[:, :, target_t, :, :]  # [B, 1, H, W]
-                    x_t = hx[:, :, target_t:target_t + 1, :, :]  # 5D保持时间维
-                    if x_t.shape[1] > refiner_phys_channels:
-                        x_t = x_t[:, :refiner_phys_channels, :, :]
-                    given_t = hm[:, :, target_t, :, :]
-                    rel_t = hr[:, :, target_t, :, :]
-                    valid_t = valid_mask_h[:, :, target_t, :, :]
+                    refined_frames = []
+                    for _t in range(Tin):
+                        v_t = v_completed[:, :, _t, :, :]  # [B,1,H,W]
+                        x_t = hx[:, :, _t:_t + 1, :, :]    # [B,C,1,H,W] 保持时间维
+                        if x_t.shape[1] > refiner_phys_channels:
+                            x_t = x_t[:, :refiner_phys_channels, :, :]
+                        given_t = hm[:, :, _t, :, :]
+                        rel_t = hr[:, :, _t, :, :]
+                        valid_t = valid_mask_h[:, :, _t, :, :]
 
-                    with torch.no_grad():
-                        v_refined_t = apply_refiner(
-                            R, v_t, x_t, given_t, rel_t, valid_t,
-                            refiner_cfg, device)
-                    v_completed = torch.cat([
-                        v_completed[:, :, :target_t],
-                        v_refined_t.unsqueeze(2),
-                        v_completed[:, :, target_t + 1:]], dim=2)
+                        with torch.no_grad():
+                            v_refined_t = apply_refiner(
+                                R, v_t, x_t, given_t, rel_t, valid_t,
+                                refiner_cfg, device)
+                        refined_frames.append(v_refined_t.unsqueeze(2))
+                    v_completed = torch.cat(refined_frames, dim=2)
 
-            # 构建预测器输入
-            features = hx[:, 1:cfg.phys_channels, :, :, :]
-            pred_in = torch.cat([
-                v_completed,
-                features,
-                hm[:, 0:1, :, :, :],
-                hr[:, 0:1, :, :, :]
-            ], dim=1)
+            # 补全质量（人工缺失区，归一化单位）：用于联合训练的模型选型
+            # [方案A] 统计所有帧的孔（同一扇区沿时间持续）
+            if chain_mode in ["C", "D"] and not is_oracle:
+                cm = (art_mask[:, 0] > 0.5) & (valid_mask_h[:, 0] > 0.5)  # [B,Tin,H,W]
+                comp_ae += (v_completed[:, 0] - hx[:, 0]).abs()[cm].sum().item()
+                comp_n += int(cm.sum().item())
+
+            # 构建预测器输入（只用风速通道 V）
+            # [口径] 从 ckpt 内嵌 cfg 恢复；旧 ckpt 缺该字段时按原行为 "recon"
+            pred_v = select_pred_v_series(
+                v_completed, hx, art_mask, resolve_mode(cfg))
+            pred_in = pred_v  # [B, 1, Tin, H, W]
 
             pred_in_p = pred_in.permute(0, 2, 1, 3, 4).contiguous()
             out_pred = P(pred_in_p)  # [B, Tout, 1, H, W]
@@ -251,16 +285,27 @@ def evaluate_on_test(G, P, R, refiner_phys_channels, refiner_n_wavelet_levels, t
                 tgt_step = fx[:, 0:1, pred_step-1:pred_step, :, :].permute(0, 2, 1, 3, 4)  # [B, 1, H, W]
                 valid_mask_f_step = (fm * fr)[:, 0:1, pred_step-1:pred_step, :, :].permute(0, 2, 1, 3, 4)
 
+                # 只评估真实 85x125 观测区（padding 是 replicate 出来的，不是观测）
+                pred_step_pred = crop_to(pred_step_pred)
+                tgt_step = crop_to(tgt_step)
+                valid_mask_f_step = crop_to(valid_mask_f_step)
+
                 # 使用新的多指标计算函数
-                mae, rmse, corr, ssim_val, valid_pts, valid_ratio = compute_prediction_metrics(
+                mae, rmse, corr, whff_val, valid_pts, valid_ratio = compute_prediction_metrics(
                     pred_step_pred, tgt_step, valid_mask_f_step
                 )
 
-                multi_step_results[pred_step]['mae'].append(mae * B)
-                multi_step_results[pred_step]['rmse'].append(rmse * B)
-                multi_step_results[pred_step]['corr'].append(corr * B)
-                multi_step_results[pred_step]['ssim'].append(ssim_val * B)
-                multi_step_results[pred_step]['valid_ratio'].append(valid_ratio * B)
+                # [指标池化 FIX] MAE/RMSE 按有效像素池化才是全局指标；corr/whff 按
+                # 有效像素加权（比按 batch 大小加权更接近池化值）；valid_ratio 单独池化。
+                # 原实现直接 `metric * B / total_samples`，在末 batch 不满、各 batch
+                # 有效像素占比不同时会把 corr/whff/valid_ratio 算偏。
+                n_pix = int(valid_pts)
+                multi_step_results[pred_step]['mae'].append(mae * n_pix)
+                multi_step_results[pred_step]['rmse'].append((rmse ** 2) * n_pix)
+                multi_step_results[pred_step]['corr'].append(corr * n_pix)
+                multi_step_results[pred_step]['whff'].append(whff_val * n_pix)
+                multi_step_results[pred_step]['valid_pts'].append(n_pix)
+                multi_step_results[pred_step]['total_pts'].append(int(pred_step_pred.numel()))
 
             total_samples += B
 
@@ -277,35 +322,40 @@ def evaluate_on_test(G, P, R, refiner_phys_channels, refiner_n_wavelet_levels, t
         if len(results['mae']) == 0:
             continue
 
-        avg_mae = sum(results['mae']) / max(total_samples, 1)
-        avg_rmse = sum(results['rmse']) / max(total_samples, 1)
-        avg_corr = sum(results['corr']) / max(total_samples, 1)
-        avg_ssim = sum(results['ssim']) / max(total_samples, 1)
-        avg_valid_ratio = sum(results['valid_ratio']) / max(total_samples, 1)
+        avg_mae = sum(results['mae']) / max(sum(results['valid_pts']), 1)
+        avg_rmse = (sum(results['rmse']) / max(sum(results['valid_pts']), 1)) ** 0.5
+        avg_corr = sum(results['corr']) / max(sum(results['valid_pts']), 1)
+        avg_whff = sum(results['whff']) / max(sum(results['valid_pts']), 1)
+        avg_valid_ratio = sum(results['valid_pts']) / max(sum(results['total_pts']), 1)
 
-        time_min = pred_step * 5  # 假设每步5分钟
+        time_min = pred_step * 9  # 1 帧 ≈ 9 分钟
         print(f"\n ⏱️  Prediction Horizon: {pred_step} step(s) ({time_min} min)")
         print(f"    MAE:          {avg_mae:.6f}")
         print(f"    RMSE:         {avg_rmse:.6f}")
         print(f"    Correlation:  {avg_corr:.6f}  (↑ 越高越好)")
-        print(f"    SSIM:         {avg_ssim:.6f}  (↑ 越高越好)")
+        print(f"    W-HFF:        {avg_whff:.6f}  (↓ 越低越好)")
         print(f"    Valid Pixels: {avg_valid_ratio*100:.2f}%  (D1: 有效评估区域占比)")
 
         all_results[f'step{pred_step}'] = {
             'mae': avg_mae,
             'rmse': avg_rmse,
             'corr': avg_corr,
-            'ssim': avg_ssim,
+            'whff': avg_whff,
             'valid_ratio': avg_valid_ratio
         }
 
     print(f"\n{'='*70}")
+
+    comp_mae = comp_ae / max(comp_n, 1)
+    if comp_n > 0:
+        print(f" 🧩 Completion MAE (norm, artificial hole): {comp_mae:.6f}")
 
     # 保存完整结果
     test_results = {
         'chain_mode': chain_mode,
         'is_oracle': is_oracle,
         'total_samples': total_samples,
+        'completion_mae': comp_mae,
         **all_results
     }
 
@@ -320,6 +370,8 @@ def evaluate_on_test(G, P, R, refiner_phys_channels, refiner_n_wavelet_levels, t
                       if f'step{step}' in all_results}
     avg_mae = sum(multi_step_mae.values()) / max(len(multi_step_mae), 1)
 
+    if return_completion:
+        return all_results, avg_mae, comp_mae
     return all_results, avg_mae
 
 
@@ -426,6 +478,19 @@ def test_joint(chain_mode=None, force_oracle=False, disable_oracle=False):
     chain_mode = cfg.chain_mode
     device = cfg.device
 
+    # [FIX] 预测器输入口径（fill）也必须切目录：训练端 train_joint.py:168-169 先拼
+    # _vfill、再拼 _wv，测试端只拼 _wv 就会去 <out>_25d_wv... 找，而权重实际在
+    # <out>_25d_vfill_wv... 下。顺序必须和训练端保持一致，否则后缀顺序对不上。
+    from untils.pred_input import isolate_output_dir as isolate_vfill_dir
+    cfg.pred_input_mode = resolve_mode(cfg)
+    isolate_vfill_dir(cfg)
+
+    # [FIX] 测试端也按 wavelet 变量切目录，和训练端 isolate_output_dir 保持一致；
+    # 否则训练开了 PWGAIN_JOINT_WAVE 后，test 会去不带 _wv 后缀的目录找 joint_best.pth。
+    from untils.joint_wavelet import resolve_wave, isolate_output_dir
+    cfg.joint_wavelet_weight, cfg.joint_wavelet_hf_only = resolve_wave(cfg)
+    isolate_output_dir(cfg)
+
     print(f"\n{'='*60}")
     print(f"Joint Model Testing Configuration:")
     print(f"  Device: {device}")
@@ -436,14 +501,36 @@ def test_joint(chain_mode=None, force_oracle=False, disable_oracle=False):
     # 1. 加载 checkpoint（包含 normalizer / G / P / R）
     model_path = os.path.join(cfg.output_dir, 'joint_best.pth')
     if not os.path.exists(model_path):
-        raise FileNotFoundError(
-            f"❌ Checkpoint not found: {model_path}\n"
-            f"   请先运行: python train_joint.py {chain_mode}"
-        )
+        # 冒烟只跑少数 epoch 时，验证集评估（eval_val_epochs=5）未触发，可能只有 last 没 best
+        last_path = os.path.join(cfg.output_dir, 'joint_last.pth')
+        if os.path.exists(last_path):
+            print("⚠️  joint_best.pth 不存在（早停/冒烟未触发 best 保存），回退用 joint_last.pth")
+            model_path = last_path
+        else:
+            raise FileNotFoundError(
+                f"❌ Checkpoint not found: {model_path}\n"
+                f"   请先运行: python train_joint.py {chain_mode}"
+            )
 
     print(f"📦 Loading checkpoint from: {model_path}")
     ckpt = torch.load(model_path, map_location=device, weights_only=False)
     norm = ckpt['normalizer']
+
+    # 循环填充必须跟训练时一致（消融 False 的权重不能用 True 的边界口径推理）
+    _ck_cfg = ckpt.get("cfg", {}) or {}
+    def _ck_get(key, default):
+        if isinstance(_ck_cfg, dict):
+            return _ck_cfg.get(key, default)
+        return getattr(_ck_cfg, key, default)
+    _use_circ = _ck_get("use_circular_pad", cfg.use_circular_pad)
+    set_circular_padding(_use_circ)
+    print(f"[Info] circular padding = {_use_circ}")
+    # 预测器输入口径同样要跟训练一致（fill/recon），旧 ckpt 缺该字段则按 recon
+    print(f"[Info] pred_input_mode = {adopt_ckpt_mode(cfg, ckpt)}")
+    # 结构消融开关（NAF/轴向注意力）也要跟训练时一致，否则 load_state_dict 形状不匹配
+    _use_naf = _ck_get("use_nafblock", cfg.use_nafblock)
+    _use_axial = _ck_get("use_axial_w", cfg.use_axial_w)
+    print(f"[Info] use_nafblock = {_use_naf}, use_axial_w = {_use_axial}")
 
     # [FIX] 测试集使用多步预测的最大步长，确保能评估所有配置的步长
     actual_pred_steps = max(cfg.multi_step_predictions) if hasattr(cfg, 'multi_step_predictions') else cfg.pred_steps
@@ -452,9 +539,9 @@ def test_joint(chain_mode=None, force_oracle=False, disable_oracle=False):
     test_loader = build_test_loader(cfg, norm, actual_pred_steps)
 
     # 3. 构建并加载模型
-    G = UNetGenerator(cfg.phys_channels * 2, 1, cfg.base_filter, use_cue=True, use_nafblock=True,
-                      use_axial_w=True).to(device)
-    P = WindFieldPredictor(input_channels=cfg.phys_channels + 2, hidden_channels=cfg.hidden_channels,
+    G = UNetGenerator(cfg.phys_channels * 2, 1, cfg.base_filter, use_cue=True,
+                      use_nafblock=_use_naf, use_axial_w=_use_axial).to(device)
+    P = WindFieldPredictor(input_channels=1, hidden_channels=cfg.hidden_channels,
                            num_layers=cfg.num_layers, kernel_size=3,
                            pred_steps=actual_pred_steps).to(device)
 

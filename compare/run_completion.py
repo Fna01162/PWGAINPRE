@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """表 4-X：补全质量对比。
 
-在固定扇区遮挡下，比较各方法补全区域的 MAE / RMSE / SSIM。
+在固定扇区遮挡下，比较各方法补全区域的 MAE / RMSE / W-HFF / CC。
 用法：
     python run_completion.py
     python run_completion.py --methods zero,linear,knn --limit 20
@@ -23,6 +23,9 @@ def parse_args():
     p = argparse.ArgumentParser()
     p.add_argument("--methods", default="all")
     p.add_argument("--rate", type=float, default=cfg.MAIN_RATE)
+    p.add_argument("--ckpt-rate", type=float, default=None,
+                   help="加载的模型权重训练遮挡率（默认=--rate；缺失率扫描固定用 "
+                        "主场景 0.3 权重评估各率时传 0.3）")
     p.add_argument("--epochs", type=int, default=cfg.EPOCHS)
     p.add_argument("--limit", type=int, default=None)
     p.add_argument("--train-limit", type=int, default=None)
@@ -50,7 +53,7 @@ def main():
         comp = api.completed_v(
             method, args.split, rate=args.rate,
             epochs=args.epochs, limit=args.limit,
-            train_limit=args.train_limit)
+            train_limit=args.train_limit, ckpt_rate=args.ckpt_rate)
         comp_flat = comp.reshape(-1, *comp.shape[-2:])
         comp_raw = inverse_v(comp_flat)
         m = metrics.all_metrics(comp_raw, truth_raw, art_flat)
@@ -59,10 +62,14 @@ def main():
             "遮挡率": args.rate,
             "MAE": round(m["MAE"], 4),
             "RMSE": round(m["RMSE"], 4),
-            "SSIM": round(m["SSIM"], 4),
+            "MAPE(%)": round(m["MAPE(%)"], 4),
+            "R2": round(m["R2"], 4),
+            "W-HFF": round(m["W-HFF"], 4),
+            "CC": round(m["CC"], 4),
         })
         print(f"   MAE={m['MAE']:.4f} RMSE={m['RMSE']:.4f} "
-              f"SSIM={m['SSIM']:.4f}")
+              f"MAPE={m['MAPE(%)']:.2f}% R2={m['R2']:.4f} "
+              f"W-HFF={m['W-HFF']:.4f} CC={m['CC']:.4f}")
 
     out = cfg.OUT_DIR / f"table4X_completion_{args.split}_{int(args.rate*100)}.csv"
     with open(out, "w", newline="", encoding="utf-8-sig") as f:
