@@ -19,6 +19,39 @@ def _pool3d(x):
     )
 
 
+_USE_KGPM = True
+
+
+def set_refiner_use_kgpm(enabled=True):
+    """切换 PSWR 瓶颈层：KGPM（NAFBlock3D）或普通卷积 ReLU 残差块。"""
+    global _USE_KGPM
+    _USE_KGPM = bool(enabled)
+    return _USE_KGPM
+
+
+def refiner_use_kgpm():
+    return _USE_KGPM
+
+
+class ConvReLUBottleneck(nn.Module):
+    """w/o KGPM：普通 3D 卷积 + ReLU 的残差块。"""
+
+    def __init__(self, channels):
+        super().__init__()
+        c = int(channels)
+        self.body = nn.Sequential(
+            nn.Conv3d(c, c, 3, padding=1, bias=True),
+            nn.GroupNorm(max(1, min(8, c)), c),
+            nn.ReLU(inplace=True),
+            nn.Conv3d(c, c, 3, padding=1, bias=True),
+            nn.GroupNorm(max(1, min(8, c)), c),
+        )
+        self.act = nn.ReLU(inplace=True)
+
+    def forward(self, x):
+        return self.act(x + self.body(x))
+
+
 class ResidualRefiner(nn.Module):
     """小波 + 物理条件引导的残差细化网络。"""
 
@@ -35,7 +68,8 @@ class ResidualRefiner(nn.Module):
 
         self.enc1 = conv3(in_channels, bf)
         self.enc2 = conv3(bf, bf * 2)
-        self.bott = NAFBlock3D(bf * 2, bf * 2)
+        self.bott = (NAFBlock3D(bf * 2, bf * 2) if _USE_KGPM
+                     else ConvReLUBottleneck(bf * 2))
         self.up = CircularWConv3d(bf * 2, bf, 3)
 
         self.dec = nn.Sequential(

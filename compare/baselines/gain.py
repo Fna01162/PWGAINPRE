@@ -31,18 +31,19 @@ def build_g():
 
 
 def _win_tensors(win, device):
-    mobs = win["valid"] * (1.0 - win["art"])
-    # 深度方法输入统一用 cue 填充版本（train.py build_contextual_fusion 口径）
-    xb = np.transpose(win["x_cue"], (3, 0, 1, 2))
-    m4 = np.repeat(mobs[None], cfg.PHYS_CHANNELS, axis=0)
-    xb = pad_to(xb)
-    m4 = pad_to(m4)
-    truth = pad_to(win["clean"][..., 0])[None, None]
-    art = pad_to(win["art"])[None, None]
-    valid = pad_to(win["valid"])[None, None]
-    given = pad_to(mobs)[None, None]
+    # GAIN 训练用 target 帧单帧，但 UNetGenerator 要求 5D [B,C,T,H,W]，保留 T=1 时间维。
+    tf = cfg.TARGET_FRAME
+    mobs = win["valid"][tf] * (1.0 - win["art"][tf])          # [H,W] 单帧
+    xb = np.transpose(win["x_cue"][tf], (2, 0, 1))             # [C,H,W]
+    m4 = np.repeat(mobs[None], cfg.PHYS_CHANNELS, axis=0)      # [C,H,W]
+    xb = pad_to(xb)[:, None]                                   # [C,1,H,W] 加时间维
+    m4 = pad_to(m4)[:, None]                                   # [C,1,H,W]
+    truth = pad_to(win["clean"][tf, ..., 0])[None, None, None]  # [1,1,1,H,W]
+    art = pad_to(win["art"][tf])[None, None, None]
+    valid = pad_to(win["valid"][tf])[None, None, None]
+    given = pad_to(mobs)[None, None, None]
     return (
-        torch.tensor(xb[None], device=device),
+        torch.tensor(xb[None], device=device),   # [1,C,1,H,W]
         torch.tensor(m4[None], device=device),
         torch.tensor(truth, device=device),
         torch.tensor(art, device=device),
@@ -110,7 +111,21 @@ def train_gain(windows, epochs, device=cfg.DEVICE):
 
 @torch.no_grad()
 def complete(g, win, device=cfg.DEVICE):
-    t = _win_tensors(win, device)
-    xb, mm, tv, gv = t[0], t[1], t[2], t[5]
-    vhat, _ = _gan_forward(g, xb, mm, tv, gv)
-    return crop_to(vhat[0, 0]).cpu().numpy().astype(np.float32)
+    # GAIN 每帧都补：把 Tin 帧作为 batch，每帧加 T=1 时间维 [B,C,1,H,W]，分块前向。
+    g.eval()
+    Tin = win["x"].shape[0]
+    mobs = win["valid"] * (1.0 - win["art"])                 # [Tin,H,W]
+    xb = np.transpose(win["x_cue"], (0, 3, 1, 2))             # [Tin,C,H,W]
+    m4 = np.repeat(mobs[:, None], cfg.PHYS_CHANNELS, axis=1)  # [Tin,C,H,W]
+    xb = pad_to(xb)[:, :, None]                               # [Tin,C,1,H,W] 加时间维
+    mm = pad_to(m4)[:, :, None]                               # [Tin,C,1,H,W]
+    xb = torch.tensor(xb, device=device)
+    mm = torch.tensor(mm, device=device)
+    outs = []
+    for s in range(0, Tin, 8):  # 分块避免 OOM
+        outs.append(g(xb[s:s + 8], mm[s:s + 8]))
+    fake = torch.cat(outs)                                    # [Tin,1,1,H,W]
+    comp = crop_to(fake[:, 0, 0]).cpu().numpy().astype(np.float32)  # [Tin,H,W]
+    mobs_np = mobs.astype(np.float32)
+    out = mobs_np * win["x"][..., 0] + (1.0 - mobs_np) * comp  # 观测位置保留原值
+    return out.astype(np.float32)

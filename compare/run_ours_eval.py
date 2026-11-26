@@ -34,9 +34,10 @@ from common import cfg as ccfg
 from common import metrics
 from common.masks import (
     window_sector, window_seed, window_structural, window_train_structural,
+    window_mixed_structural,
 )
 from untils.data import (
-    SlidingWindowDataset, build_generator_inputs, crop_to,
+    SlidingWindowDataset, build_generator_inputs, crop_to, Normalizer,
 )
 from untils.refiner import apply_refiner
 from untils.pred_input import (select_pred_v_series, resolve_mode,
@@ -57,11 +58,13 @@ def parse_args():
                    help="链路模式：C=补全固定 / D=联合训练（默认 D）")
     p.add_argument("--label", default=None,
                    help="追加到表里的方法名（默认按链路自动命名）")
-    p.add_argument("--mask", choices=["train", "compare"], default="train",
-                   help="遮挡生成器：train=主项目训练用结构楔(默认，与基线同口径) / "
-                        "compare=numpy 复现版(仅诊断用)")
+    p.add_argument("--mask", choices=["train", "compare", "mixed"], default="train",
+                   help="遮挡生成器：train=全帧同位置遮(默认，与基线同口径) / "
+                        "compare=单帧遮(仅诊断用) / mixed=每帧独立随机wedges(随机扰动)")
     p.add_argument("--ckpt", default=None,
                    help="权重路径；默认按当前口径自动定位 <output_dir>[_vfill]/joint_best.pth")
+    p.add_argument("--norm-from", default=None,
+                   help="仅诊断：从指定 checkpoint 覆盖 normalizer（用于验证冻结 G 的归一化是否匹配）")
     return p.parse_args()
 
 
@@ -78,6 +81,13 @@ def main():
     ccfg.set_seed()
     cfg = Config(chain_mode=args.chain)
     device = torch.device(cfg.device)
+
+    # [FIX] 顺序必须和训练端 train_joint.py:168-169 一致：先 _vfill、再 _wv。
+    # 只拼 _wv 的话，下面 resolve_ckpt_dir() 会把 _vfill 追加到末尾，
+    # 拼出 <out>_25d_wv0.1_hf_vfill，而权重实际在 <out>_25d_vfill_wv0.1_hf → 找不到。
+    from untils.pred_input import isolate_output_dir as isolate_vfill_dir
+    cfg.pred_input_mode = resolve_mode(cfg)
+    isolate_vfill_dir(cfg)
 
     # [FIX] eval 端也按 wavelet 变量切目录，和训练端 isolate_output_dir 保持一致，
     # 否则训练开了 PWGAIN_JOINT_WAVE 后 eval 会去不带 _wv 后缀的目录找 joint_best.pth。
@@ -102,19 +112,32 @@ def main():
     print(f"加载真实模型（链路 {cfg.chain_mode}，口径 {resolve_mode(cfg)}）：{model_path}")
     ckpt = torch.load(model_path, map_location=device, weights_only=False)
     norm = ckpt["normalizer"]
+    if args.norm_from:
+        _nck = torch.load(args.norm_from, map_location=device, weights_only=False)
+        _raw = _nck.get("normalizer", _nck) if isinstance(_nck, dict) else _nck
+        if isinstance(_raw, dict):
+            _obj = Normalizer(cfg.normalize, cfg.clip_percentile, cfg.phys_channels)
+            for _k, _v in _raw.items():
+                setattr(_obj, _k, _v)
+            norm = _obj
+        else:
+            norm = _raw
+        print(f"⚠️  诊断：normalizer 已覆盖为 {args.norm_from}")
+        print(f"    lo={norm.lo}, hi={norm.hi}")
     print(f"  [ckpt] 预测器输入口径 = {adopt_ckpt_mode(cfg, ckpt)}")
     _ck_cfg = ckpt.get("cfg", {}) or {}
     _ck_get = (lambda k, d: _ck_cfg.get(k, d) if isinstance(_ck_cfg, dict)
                else getattr(_ck_cfg, k, d))
     _use_naf = _ck_get("use_nafblock", True)
     _use_axial = _ck_get("use_axial_w", True)
+    _use_cue = _ck_get("use_cue", True)
     # 循环填充也要跟训练一致（消融 False 的权重不能按 True 推理）
     from untils.circular_pad import set_circular_padding
     set_circular_padding(_ck_get("use_circular_pad", cfg.use_circular_pad))
 
     # G：8 通道（4 物理 + 4 掩码），输出 1 通道 V；结构开关从 ckpt 内嵌 cfg 恢复
     G = UNetGenerator(cfg.phys_channels * 2, 1, cfg.base_filter,
-                      use_cue=True, use_nafblock=_use_naf,
+                      use_cue=_use_cue, use_nafblock=_use_naf,
                       use_axial_w=_use_axial).to(device)
     # P：只用风速通道 V；按多步（max multi_step）构建以匹配权重
     P = WindFieldPredictor(1, cfg.hidden_channels,
@@ -125,7 +148,9 @@ def main():
     G.eval(); P.eval()
     R, rphys, rlev = build_refiner_from_checkpoint(ckpt, cfg, device)
 
-    ds = SlidingWindowDataset(cfg.test_npy, normalizer=norm,
+    data_path = cfg.val_npy if args.split == "val" else cfg.test_npy
+    print(f"评估数据：split={args.split} -> {data_path}")
+    ds = SlidingWindowDataset(data_path, normalizer=norm,
                               input_steps=cfg.input_steps,
                               pred_steps=max(cfg.multi_step_predictions),
                               phys_channels=cfg.phys_channels)
@@ -161,6 +186,10 @@ def main():
                     art_l.append(window_train_structural(
                         (hm * hr)[b, 0].cpu().numpy(), args.rate, seed,
                         target_t))
+                elif args.mask == "mixed":
+                    art_l.append(window_mixed_structural(
+                        (hm * hr)[b, 0].cpu().numpy(), args.rate, seed,
+                        target_t))
                 else:
                     vw = (hm * hr)[b, 0].cpu().numpy()
                     art_l.append(window_structural(vw, args.rate, seed, target_t))
@@ -175,7 +204,7 @@ def main():
             min_ = hm * (1 - art5)
             z = torch.zeros_like(xin)
             cue, em = make_training_cue(xin, min_, hr, hm, target_t)
-            if not cfg.use_cue:
+            if not _use_cue:
                 cue = torch.zeros(B, 1, *hx.shape[-2:], device=device,
                                   dtype=hx.dtype)
             xb = build_contextual_fusion(xin, em, cue, z, 0.)
@@ -275,14 +304,14 @@ def main():
           f"MAPE={crow['MAPE(%)']:.2f}% R2={crow['R2']:.4f} "
           f"W-HFF={crow['W-HFF']:.4f} CC={crow['CC']:.4f}")
     for s, prow in prows.items():
-        label = ccfg.step_label(step_frame=s)
-        print(f"表4-Y 预测 {label}：MAE={prow['MAE']:.4f} RMSE={prow['RMSE']:.4f} "
+        step_lab = ccfg.step_label(step_frame=s)
+        print(f"表4-Y 预测 {step_lab}：MAE={prow['MAE']:.4f} RMSE={prow['RMSE']:.4f} "
               f"MAPE={prow['MAPE(%)']:.2f}% R2={prow['R2']:.4f} "
               f"W-HFF={prow['W-HFF']:.4f} CC={prow['CC']:.4f}")
 
     # 独立 CSV（始终写）
     standalone = ccfg.OUT_DIR / \
-        f"ours_real_{args.split}_{int(args.rate*100)}.csv"
+        f"ours_real_{args.chain.upper()}_{args.split}_{int(args.rate*100)}.csv"
     with open(standalone, "w", newline="", encoding="utf-8-sig") as f:
         w = csv.writer(f)
         w.writerow(["表", "预测步长", "MAE", "RMSE", "MAPE(%)", "R2", "W-HFF", "CC"])
@@ -314,10 +343,17 @@ def _append_rows(args, crow, prows, label):
     rate = int(args.rate * 100)
     t4x = ccfg.OUT_DIR / f"table4X_completion_{args.split}_{rate}.csv"
     t4y = ccfg.OUT_DIR / f"table4Y_downstream_{args.split}_{rate}.csv"
+    # 清理旧版标签覆盖 bug 留下的 9min/36min/1h/... 行，以及本次要更新的 Ours 行。
+    stale_labels = {ccfg.step_label(step_frame=s)
+                    for s in ccfg.MULTI_STEP_PREDICTIONS}
+    stale_labels.add(label)
+    # 兼容旧版 D 链简写标签 "Ours"：用 canonical 标签重跑时一并清掉，避免同一张表留两行 Ours。
+    if args.chain.upper() == "D":
+        stale_labels.add("Ours")
 
     if t4x.exists():
         rows, fn = _read_csv(t4x)
-        rows = [r for r in rows if r.get("补全方法") != label]
+        rows = [r for r in rows if r.get("补全方法") not in stale_labels]
         row = {
             "补全方法": label, "遮挡率": args.rate,
             "MAE": round(crow["MAE"], 4),
@@ -340,7 +376,7 @@ def _append_rows(args, crow, prows, label):
     if t4y.exists():
         rows, fn = _read_csv(t4y)
         # 多步：每个目标步长一行，去掉本方法旧行后按步长追加
-        rows = [r for r in rows if r.get("补全方法") != label]
+        rows = [r for r in rows if r.get("补全方法") not in stale_labels]
         for s, prow in prows.items():
             row = {
                 "补全方法": label, "遮挡率": args.rate,

@@ -9,12 +9,13 @@
 """
 import argparse
 import csv
-from pathlib import Path
+import gc
 
 import numpy as np
+import torch
 
 from common import cfg
-from common.data import build_windows, inverse_v
+from common.data import iter_windows, inverse_v
 from common import metrics
 from baselines import api
 
@@ -38,9 +39,15 @@ def main():
     cfg.set_seed()
     methods = api.ALL if args.methods == "all" else args.methods.split(",")
 
-    windows = build_windows(args.split, args.rate, args.limit)
-    truth = np.stack([w["clean"][..., 0] for w in windows])
-    art = np.stack([w["art"] for w in windows])
+    # 只保留评估需要的 clean[...,0] 和 art，不保留完整窗口字典。
+    truth_parts, art_parts = [], []
+    for w in iter_windows(args.split, args.rate, args.limit):
+        truth_parts.append(w["clean"][..., 0].copy())
+        art_parts.append(w["art"].copy())
+    truth = np.stack(truth_parts)
+    art = np.stack(art_parts)
+    del truth_parts, art_parts
+    gc.collect()
 
     truth_flat = truth.reshape(-1, *truth.shape[-2:])
     art_flat = art.reshape(-1, *art.shape[-2:])
@@ -49,7 +56,7 @@ def main():
     rows = []
     for method in methods:
         method = method.strip()
-        print(f"== 补全方法: {method} ==")
+        print(f"== 补全方法: {method} ==", flush=True)
         comp = api.completed_v(
             method, args.split, rate=args.rate,
             epochs=args.epochs, limit=args.limit,
@@ -69,7 +76,12 @@ def main():
         })
         print(f"   MAE={m['MAE']:.4f} RMSE={m['RMSE']:.4f} "
               f"MAPE={m['MAPE(%)']:.2f}% R2={m['R2']:.4f} "
-              f"W-HFF={m['W-HFF']:.4f} CC={m['CC']:.4f}")
+              f"W-HFF={m['W-HFF']:.4f} CC={m['CC']:.4f}", flush=True)
+        # 逐个方法释放，防止 numpy 数组与下一方法的补全/训练数组叠加。
+        del comp, comp_flat, comp_raw
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     out = cfg.OUT_DIR / f"table4X_completion_{args.split}_{int(args.rate*100)}.csv"
     with open(out, "w", newline="", encoding="utf-8-sig") as f:

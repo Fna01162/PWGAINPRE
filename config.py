@@ -48,7 +48,7 @@ class Config:
         # 输出目录也会带 _25d 后缀，旧实验目录一帧不动。
         self.dataset_tag = os.environ.get("PWGAIN_DATASET", "").strip().lower()
         if self.dataset_tag == "25d":
-            self.data_dir = os.path.join(self.base_dir, "dataset/split_32_25d")
+            self.data_dir = os.path.join(self.base_dir, "dataset/split_32_25d_byday")
         else:
             self.dataset_tag = ""            # 其余取值一律退回默认 3 天，避免拼错悄悄换数据集
             self.data_dir = os.path.join(self.base_dir, "dataset/split_32")
@@ -72,7 +72,8 @@ class Config:
         self.time_steps = 10                # 预训练样本时间步（10帧窗口，cue 才有可用上下文）
         self.target_idx = 9                 # 预训练监督帧（窗口最后一帧）
         self.drop_prob = 0.30               # 结构缺失率（真实场景口径，与评估一致）
-        self.use_cue = True                 # GAIN contextual cue 填充缺失区
+        # 消融开关：w/o Cue。关闭后 context cue 恒为 0，缺失区由随机噪声填充。
+        self.use_cue = os.environ.get("PWGAIN_CUE", "1").strip().lower() not in ("0", "false", "no")
         # 消融开关：NAF 块（方向解耦 KGPM + SimpleGate）与 W 向轴向注意力。
         # 环境变量 PWGAIN_NAFBLOCK=0 / PWGAIN_AXIAL=0 可关，默认开启=现有全部权重口径。
         self.use_nafblock = os.environ.get("PWGAIN_NAFBLOCK", "1").strip().lower() not in ("0", "false", "no")
@@ -86,6 +87,11 @@ class Config:
         self.hint_rate = 0.3                # 判别器 hint 概率
         self.use_refiner = os.environ.get("PWGAIN_REFINER", "1").strip().lower() not in ("0", "false", "no")
         self.use_wavelet = os.environ.get("PWGAIN_WAVELET", "1").strip().lower() not in ("0", "false", "no")
+        # 消融开关：PSWR 瓶颈层的 KGPM。关闭后换成普通卷积 + ReLU 残差块。
+        self.use_kgpm = os.environ.get("PWGAIN_KGPM", "1").strip().lower() not in ("0", "false", "no")
+        # 消融开关：w/o Joint。仅用于保留 D 链路控制变量的诊断；论文主口径的
+        # 两阶段分离应直接使用 C 链路（冻结补全网络后单独训练预测器）。
+        self.joint_detach_pred = os.environ.get("PWGAIN_JOINT_DETACH", "0").strip().lower() in ("1", "true", "yes")
         self.use_physics = os.environ.get("PWGAIN_PHYSICS", "1").strip().lower() not in ("0", "false", "no")
         self.protect_bad_rays_refiner = True
         self.adv_weight = 0.1
@@ -118,16 +124,20 @@ class Config:
             self.pretrain_output_dir += f"_{self.exp_tag}"
 
         # ==================== 时间窗口 ====================
-        self.input_steps = 10               # 输入历史长度 (Tin)
-        self.pred_steps = 40               # 预测未来长度 (Tout) = max(multi_step_predictions)
+        # [敏感性分析] 输入窗口长度 Tin 与预测步长列表可用环境变量覆盖，
+        # 目录名自带 Tin/Tout 后缀，不同取值自动隔离，无需另设 exp_tag。
+        self.input_steps = int(os.environ.get("PWGAIN_INPUT_STEPS", "36"))  # 输入历史长度 (Tin)
         # 多步预测列表：实测单层帧间隔 ≈8.9 分钟，按 9 分钟折算
         #   1帧≈9min, 3帧≈27min, 7帧≈1.05h, 13帧≈1.95h, 27帧≈4.05h, 40帧≈6.00h
         # 前两档提供近期退化曲线，后四档对齐 1h/2h/4h/6h。
-        self.multi_step_predictions = [1, 3, 7, 13, 27, 40]
+        # 默认 9min/36min/1h/2h/3h/5.3h；预测步长敏感性分析用 PWGAIN_MULTI_STEP 覆盖。
+        _multi_step = os.environ.get("PWGAIN_MULTI_STEP", "1,4,7,14,21,36")
+        self.multi_step_predictions = [int(x.strip()) for x in _multi_step.split(",") if x.strip()]
+        self.pred_steps = max(self.multi_step_predictions)  # 预测未来长度 (Tout) = max(multi_step_predictions)
 
         # ==================== 训练超参数 ====================
         self.epochs = 100
-        self.batch_size = 4
+        self.batch_size = int(os.environ.get("PWGAIN_BATCH_SIZE", "4"))
         self.num_workers = 4
         self.lr = 2e-4                       # 统一学习率 (G/D/P)
         self.betas = (0.5, 0.999)
@@ -140,7 +150,6 @@ class Config:
             # 25 天集：滑窗 = input_steps(10) + max(multi_step_predictions)(40) = 50 帧。
             # 空卡实测 15.5 GB 可用；pred_steps 从 120 降到 40 后预测头显存约剩 1/3，
             # batch 4 预计占 7 GB 上下，余量充足。
-            self.batch_size = 4
         self.grad_clip = 5.0
 
         # ==================== 损失权重 ====================
@@ -148,7 +157,9 @@ class Config:
         # 不同 λ 自动隔离，无需再设 exp_tag）
         self.lambda_pred = float(os.environ.get("PWGAIN_LAMBDA_PRED", "0.1"))  # 预测损失权重
         self.recon_weight = 1.0            # 预训练重建权重 (train.py 里再乘 alpha)
-        self.joint_recon_weight = 10.0     # 联合训练重建权重 (仅 train_joint.py 使用)
+        # 联合训练重建权重，可用 PWGAIN_JOINT_RECON_WEIGHT 覆盖（敏感性分析用；
+        # 偏离默认值 10.0 时目录名自动追加 _rw{value}，避免覆盖默认权重）
+        self.joint_recon_weight = float(os.environ.get("PWGAIN_JOINT_RECON_WEIGHT", "10.0"))
         self.lambda_val_recon = 1.0        # 选型时补全MAE权重 (score=pred+λ*completion)
 
         # ==================== 模型架构 (关键参数) ====================
@@ -159,7 +170,8 @@ class Config:
         # ==================== Refiner 细化网络参数 ====================
         self.refiner_base_filter = 16       # Refiner 基础通道数
         self.n_wavelet_levels = 1           # 小波分解层数 (1层=4通道, 2层=7通道); 与预训练 G_best.pth 的 Refiner(13通道) 对齐
-        self.use_wavelet = True             # 是否使用小波特征
+        # use_wavelet 已在“预训练参数”区由 PWGAIN_WAVELET 初始化，这里不能再次硬编码 True，
+        # 否则 w/o Wavelet 消融会静默失效。
         self.refiner_max_delta = 0.30       # Refiner 残差最大幅度限制
 
         # ==================== 方位角循环填充（消融开关）====================
@@ -182,6 +194,11 @@ class Config:
         if self.exp_tag:
             self.gain_pretrain_path += f"_{self.exp_tag}"
         self.gain_pretrain_path += "/G_best.pth"  # 预训练GAIN补全网络 (drop_prob=0.30 重训版, 30% 结构缺失口径) (空字符串=不加载)
+        # 消融专用：允许复用某个变体的预训练补全权重（例如 w/o Joint 复用 Full 的 G_best，
+        # 保证唯一变量是“是否联合训练”）。
+        _gain_override = os.environ.get("PWGAIN_GAIN_PRETRAIN", "").strip()
+        if _gain_override:
+            self.gain_pretrain_path = _gain_override
 
         # C链路 Refiner 来源：优先复用 D 链路（联合训练）训好的 Refiner 权重。
         # 空字符串 = 自动使用同任务 D 链路的 joint_best.pth；可改为任意 checkpoint 路径。
@@ -208,6 +225,20 @@ class Config:
         set_topology(self.use_topology)
         from untils.NAF_Block import set_use_simplegate
         set_use_simplegate(self.use_simplegate)
+        from untils.refiner import set_refiner_use_kgpm
+        set_refiner_use_kgpm(self.use_kgpm)
+        if not self.use_cue:
+            print("[cfg] context cue 已关闭（缺失区退化为随机噪声填充）"
+                  "—— 仅用于 w/o Cue 消融")
+        if not self.use_wavelet:
+            print("[cfg] PSWR 小波分解支路已关闭（Refiner 只做空间域残差细化）"
+                  "—— 仅用于 w/o Wavelet 消融")
+        if not self.use_kgpm:
+            print("[cfg] PSWR 瓶颈 KGPM 已关闭（替换为普通卷积 + ReLU 残差块）"
+                  "—— 仅用于 w/o KGPM 消融")
+        if self.joint_detach_pred:
+            print("[cfg] 预测损失已从补全前端 detach（G/R 不接收预测梯度）"
+                  "—— 仅用于 w/o Joint 诊断")
         if not self.use_circular_pad:
             print("[cfg] 方位角 circular padding 已关闭（W 方向零填充）"
                   "—— 仅用于 w/o Circular Padding 消融，别拿它出正式结果")
@@ -243,6 +274,9 @@ class Config:
         # 消融/实验变体同样隔离，避免覆盖主实验
         if getattr(self, "exp_tag", ""):
             task_name += f"_{self.exp_tag}"
+        # 联合重建权重偏离默认值时加后缀，避免覆盖默认权重的结果（敏感性分析用）
+        if getattr(self, "joint_recon_weight", 10.0) != 10.0:
+            task_name += f"_rw{self.joint_recon_weight:g}"
         self.output_dir = os.path.join(self.base_dir, "outputs_single_v", task_name)
         self.model_path = os.path.join(self.output_dir, "joint_best.pth")
         os.makedirs(self.output_dir, exist_ok=True)

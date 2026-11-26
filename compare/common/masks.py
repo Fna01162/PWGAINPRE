@@ -134,3 +134,50 @@ def window_train_structural(valid_window, rate, seed, target_frame=None):
         seed=int(seed), valid_mask=torch.from_numpy(allowed)[None, None])
     art0 = out[0, 0].numpy().astype(np.float32)  # [H,W]
     return np.repeat(art0[None], T, axis=0)
+
+
+def window_mixed_structural(valid_window, rate, seed, target_frame=None):
+    """混合 mask：每帧独立随机 wedges（V2d 形状），原始缺失达标则跳过。
+
+    与 window_train_structural 的区别：
+      - 每帧独立 seed，wedges 位置/形状逐帧不同（模拟随机扰动）
+      - 若某帧原始缺失率已达 rate，该帧不加人工缺失
+      - 若原始缺失 < rate，只补差额（人工缺失数 = 目标 - 原始）
+
+    物理语义 = 随机缺失（雨、云、临时遮挡），每帧位置不同。
+    """
+    import torch
+    from untils.data import generate_v2d_structural_missing_mask, BAD_RAYS, PAD_LEFT, PAD_W
+
+    T, H, W = valid_window.shape
+    art = np.zeros((T, H, W), dtype=np.float32)
+    _off = PAD_LEFT if W >= PAD_W else 0
+
+    for t in range(T):
+        valid_t = (valid_window[t] > 0.5).astype(np.float32)
+        total = valid_t.size
+        orig_miss = total - valid_t.sum()
+        target_miss = rate * total
+        need_art = target_miss - orig_miss
+        # 原始缺失已达标，或差额太小，跳过
+        if need_art < 1.0:
+            continue
+
+        allowed = valid_t.copy()
+        for ray in BAD_RAYS:
+            j = int(ray) + _off
+            if 0 <= j < W:
+                allowed[:, j] = 0.0
+        if allowed.sum() == 0:
+            continue
+
+        # 人工 drop_prob 相对有效区域（与 actual_rate 同口径）
+        art_drop_prob = float(need_art / allowed.sum())
+        art_drop_prob = min(art_drop_prob, 0.95)
+
+        out, _ = generate_v2d_structural_missing_mask(
+            1, H, W, torch.device("cpu"), art_drop_prob,
+            seed=int(seed + t), valid_mask=torch.from_numpy(allowed)[None, None])
+        art[t] = out[0, 0].numpy().astype(np.float32)
+
+    return art

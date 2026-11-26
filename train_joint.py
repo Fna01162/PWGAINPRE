@@ -43,12 +43,37 @@ def set_seed(seed=42):
         torch.backends.cudnn.benchmark = False
 
 
+def _infer_refiner_cfg_from_in_ch(in_ch, cfg):
+    """按 Refiner 的 in_channels 反推 (phys_channels, n_wavelet_levels)。
+
+    Refiner 输入 = phys_channels + 5(几何3 + 掩码2) + wavelet_feature_channels(levels)。
+    预训练时的 wavelet 层数可能与当前 config 不同，硬匹配会把预训练 R 误判为不兼容。
+    """
+    from untils.wavelet import wavelet_feature_channels as _wfc
+    default_phys = int(cfg.phys_channels)
+    default_levels = int(getattr(cfg, 'n_wavelet_levels', 1))
+    if not getattr(cfg, 'use_wavelet', True):
+        return (default_phys, default_levels) if in_ch == default_phys + 5 else (None, None)
+    if default_phys + 5 + _wfc(default_levels) == in_ch:
+        return default_phys, default_levels
+    for levels in range(1, 5):
+        phys = in_ch - 5 - _wfc(levels)
+        if 1 <= phys <= default_phys:
+            return phys, levels
+    return None, None
+
+
 def load_refiner_from_checkpoint(ckpt_path, cfg, device):
     """从外部 checkpoint 加载与当前配置通道匹配的 Refiner（供 C 链路复用 D 链路的 R）。
 
+    [FIX] 通道不匹配时不再直接跳过，而是按 ckpt 实际 in_channels 反推
+    (phys_channels, n_wavelet_levels) 后加载 —— 否则预训练 G_best 里那个
+    与冻结 G 配套的 R 会被判成"不兼容"而丢弃，C 转而抓 D 的 R（分布不匹配，
+    会把补全从 0.05 拉到 0.42）。
+
     Returns:
         (R, refiner_phys_channels, refiner_n_wavelet_levels)；
-        路径不存在 / 无 refiner 键 / 通道不匹配时返回 (None, cfg 值, cfg 值)。
+        路径不存在 / 无 refiner 键 / 完全无法反推时返回 (None, cfg 值, cfg 值)。
     """
     phys = int(cfg.phys_channels)
     wl = int(getattr(cfg, 'n_wavelet_levels', 1))
@@ -71,22 +96,22 @@ def load_refiner_from_checkpoint(ckpt_path, cfg, device):
         print(f"⚠️  Cannot infer in_channels from {ckpt_path}, Refiner skipped")
         return None, phys, wl
 
-    from untils.wavelet import wavelet_feature_channels as _wfc
     in_ch = int(enc1.shape[1])
-    if getattr(cfg, 'use_wavelet', True):
-        expected = cfg.phys_channels + 5 + _wfc(wl)
-    else:
-        expected = cfg.phys_channels + 5
-    if in_ch != expected:
-        print(f"⚠️  Refiner from {ckpt_path}: in_channels={in_ch} != expected {expected}, Refiner skipped")
+    phys_i, wl_i = _infer_refiner_cfg_from_in_ch(in_ch, cfg)
+    if phys_i is None:
+        print(f"⚠️  Refiner from {ckpt_path}: in_channels={in_ch} 无法反推配置，Refiner skipped")
         return None, phys, wl
+    if (phys_i, wl_i) != (phys, wl):
+        print(f"ℹ️  Refiner from {ckpt_path}: in_channels={in_ch} 与当前配置"
+              f"(phys={phys}, levels={wl})不符，按 phys={phys_i}, levels={wl_i} 适配")
 
     base_filter = int(enc1.shape[0])
     R = ResidualRefiner(in_channels=in_ch, base_filter=base_filter).to(device)
     R.load_state_dict(ref_state)
     R.eval()
-    print(f"✅ Refiner loaded from {ckpt_path}: in_channels={in_ch}, base_filter={base_filter}")
-    return R, phys, wl
+    print(f"✅ Refiner loaded from {ckpt_path}: in_channels={in_ch}, "
+          f"base_filter={base_filter}, phys={phys_i}, levels={wl_i}")
+    return R, phys_i, wl_i
 
 
 def save_checkpoint(epoch, G, D, P, R, norm, cfg, is_best=False, is_last=False, save_epoch_ckpt=False):
@@ -208,8 +233,25 @@ def train_joint(chain_mode=None):
     print("Loading data for normalizer...")
     train_data_raw = np.load(cfg.train_npy)
     obs, rel = make_obs_rel(train_data_raw, cfg.phys_channels)
-    norm = Normalizer(cfg.normalize, cfg.clip_percentile, cfg.phys_channels)
-    norm = norm.fit(train_data_raw, obs)
+    # C 链冻结预训练 G/R 时必须沿用预训练 normalizer：G 的输入分布和输出反归一化
+    # 都是按 G_best 里那套 lo/hi/mean/std 训练出来的，重新 fit 会让冻结 G 直接 OOD。
+    if (chain_mode == "C" and cfg.gain_pretrain_path
+            and os.path.exists(cfg.gain_pretrain_path)):
+        print(f"🔒 Chain C: 使用预训练 normalizer：{cfg.gain_pretrain_path}")
+        _pk = torch.load(cfg.gain_pretrain_path, map_location="cpu", weights_only=False)
+        _pre_norm = _pk.get("normalizer")
+        if _pre_norm is None:
+            raise RuntimeError(
+                "C 链需要预训练 normalizer，但 G_best.pth 里没有 normalizer 字段；"
+                "请检查预训练权重是否完整。")
+        norm = Normalizer(cfg.normalize, cfg.clip_percentile, cfg.phys_channels)
+        _src = _pre_norm if isinstance(_pre_norm, dict) else _pre_norm.__dict__
+        for _k, _v in _src.items():
+            setattr(norm, _k, _v)
+        print(f"✅ Pretrain normalizer loaded: lo={norm.lo}, hi={norm.hi}")
+    else:
+        norm = Normalizer(cfg.normalize, cfg.clip_percentile, cfg.phys_channels)
+        norm = norm.fit(train_data_raw, obs)
     del train_data_raw, obs, rel
 
     # [FIX] 必须在创建dataset之前定义actual_pred_steps！
@@ -253,7 +295,8 @@ def train_joint(chain_mode=None):
     # 测试集评估已拆分到 test_joint.py（训练结束后请运行 python test_joint.py <链模式>）
 
     # 2. 网络初始化
-    G = UNetGenerator(cfg.phys_channels * 2, 1, cfg.base_filter, use_cue=True,
+    G = UNetGenerator(cfg.phys_channels * 2, 1, cfg.base_filter,
+                      use_cue=getattr(cfg, 'use_cue', True),
                       use_nafblock=getattr(cfg, 'use_nafblock', True),
                       use_axial_w=getattr(cfg, 'use_axial_w', True)).to(device)
     # D 的输入是 cat(v, hint) -> 2通道，不是 phys_channels*2
@@ -332,13 +375,21 @@ def train_joint(chain_mode=None):
                     print(f"     Current:     in_channels={expected_in_ch} (based on your config)")
 
                     if freeze_G:
-                        # [P0-2 FIX] C链路：不使用随机初始化的冻结 Refiner。
-                        # 随机 R 被冻结会向 GAIN 输出叠加随机扰动，污染 C 链路补全结果；
-                        # 直接降级为 R=None，C 链路使用 GAIN 原始补全输出。
-                        print(f"\n🔒 Chain C: falling back to R=None (no Refiner)")
-                        print(f"   → 随机 Refiner 被冻结会向 GAIN 输出叠加随机扰动，")
-                        print(f"     C 链路将直接使用 GAIN 原始补全输出\n")
-                        R = None
+                        # C 链路：G 是冻结的预训练 G，R 必须与它配套 —— 不能丢弃换成 D 的 R。
+                        # 预训练时的 wavelet 层数可能和当前 config 不同，这里按 ckpt 的
+                        # 实际 in_channels 反推后加载，保证 R 和 G 是同一次预训练的产物。
+                        _phys_i, _wl_i = _infer_refiner_cfg_from_in_ch(in_ch_from_ckpt, cfg)
+                        if _phys_i is not None:
+                            R = ResidualRefiner(in_channels=in_ch_from_ckpt,
+                                                base_filter=getattr(cfg, 'refiner_base_filter', 16)).to(device)
+                            R.load_state_dict(refiner_ckpt)
+                            refiner_phys_channels = _phys_i
+                            refiner_n_wavelet_levels = _wl_i
+                            print(f"✅ Chain C: Refiner 按预训练实际配置加载 "
+                                  f"(in_channels={in_ch_from_ckpt}, phys={_phys_i}, levels={_wl_i})")
+                        else:
+                            print(f"\n🔒 Chain C: 无法反推 Refiner 配置，回退 R=None（不会去用 D 的 R）\n")
+                            R = None
                     else:
                         # D链路：保持随机初始化并从头训练（参与联合优化）
                         print(f"\n🔧 Decision: Creating NEW Refiner with current config (ignoring checkpoint weights)")
@@ -366,34 +417,20 @@ def train_joint(chain_mode=None):
         #   D链路：按配置新建随机 Refiner，参与联合训练
         if R is None:
             if freeze_G:
-                # 自动定位同任务 D 链路的 joint_best.pth。
-                # 目录名形如 joint_pred_Tin10_Tout1_lp0.1_D[_vfill][_25d]；
-                # 按 cfg 字段重建兄弟目录，兼容 fill 隔离后缀，避免字符串切片切掉 "vfill"。
-                _tag = getattr(cfg, "dataset_tag", "")
-                _etag = getattr(cfg, "exp_tag", "")
-                _vfill = "_vfill" if getattr(cfg, "pred_input_mode", "") == "fill" else ""
-                _base = (f"joint_pred_Tin{cfg.input_steps}_Tout{cfg.pred_steps}"
-                         f"_lp{cfg.lambda_pred}_D")
-                if _tag:
-                    _base += f"_{_tag}"
-                if _etag:
-                    _base += f"_{_etag}"
-                # [FIX] D 链路的权重可能落在 _wv 隔离目录下（PWGAIN_JOINT_WAVE>0 时
-                # 训练端训练完会给目录追加 _wv{weight}[_hf]）。这里若只拼 _vfill，
-                # 就会去找 ..._D_25d_vfill/joint_best.pth——那里不存在，
-                # load_refiner_from_checkpoint 返回 None，C 链路静默退化成裸 GAIN 输出，
-                # 指标看起来正常但 Refiner 实际没参与，属于最难发现的那类错误。
-                from untils.joint_wavelet import wave_suffix
-                _wave = wave_suffix(cfg)
-                _d_dir = os.path.join(cfg.base_dir, "outputs_single_v",
-                                      _base + _vfill + _wave)
-                d_ckpt_path = os.path.join(_d_dir, "joint_best.pth")
-                user_src = getattr(cfg, 'refiner_pretrain_path', '')
-                src = user_src if user_src else d_ckpt_path
-                R, refiner_phys_channels, refiner_n_wavelet_levels = \
-                    load_refiner_from_checkpoint(src, cfg, device)
+                # C 链路：R 必须来自预训练 G_best（和冻结的 G 是同一次训练的产物）。
+                # [FIX] 这里原来默认去 D 的 joint_best 抓 R，但 D 的 R 是在 D 训练后的
+                # G 输出上拟合的，与冻结的预训练 G 分布不一致，会让补全从 0.05 掉到 0.42。
+                # 现在优先级：refiner_pretrain_path（显式指定）> gain_pretrain_path 自带的 R；
+                # 两者都拿不到就明确跳过，不再静默回落 D。
+                _rp = getattr(cfg, 'refiner_pretrain_path', '')
+                _gp = getattr(cfg, 'gain_pretrain_path', '')
+                src = _rp if _rp else (_gp if (_gp and os.path.exists(_gp)) else '')
+                if src:
+                    R, refiner_phys_channels, refiner_n_wavelet_levels = \
+                        load_refiner_from_checkpoint(src, cfg, device)
                 if R is None:
-                    print("ℹ️  Chain C: Refiner skipped (no compatible checkpoint) — using raw GAIN output")
+                    print("ℹ️  Chain C: Refiner skipped —— 预训练 G_best 里没有可用 R。\n"
+                          "   → 如需复用 D 的 R，请显式设 cfg.refiner_pretrain_path 指向 D 的 joint_best.pth。")
             else:
                 phys_ch = cfg.phys_channels
                 geom_ch = 3  # Range, sinθ, cosθ
@@ -523,22 +560,36 @@ def train_joint(chain_mode=None):
 
             B, C, Tin, H, W = hx.shape
 
-            # ==================== [方案A] 结构楔 mask 打满全部 Tin 帧 + cue 填充 ====================
-            # 同一扇区沿时间持续（固定坏射线），每帧缺同一批射线；允许区域 = 窗口内
-            # 所有帧都有效的射线，保证每帧该位置都有真值。这样预测器输入的每个历史帧
-            # 都缺同一块，"补全→预测"的因果链才被真正检验（原实现只遮最后一帧，导致
-            # 10%/30%/50% 下游预测数字几乎不变）。
+            # ==================== [混合 mask] 每帧独立随机 wedges + 原始缺失达标跳过 ====================
+            # 每帧独立 seed，wedges 位置/形状逐帧不同（模拟随机扰动）；
+            # 若某帧原始缺失率已达 drop_prob，该帧不加人工缺失。
+            # [显存优化] 全程在 CPU 生成，最后一次搬回 GPU，避免逐帧在 GPU 累积中间变量。
             valid_mask_h = (hm * hr)  # [B, C, Tin, H, W]
             target_t = Tin - 1
 
-            allowed_all = torch.all(valid_mask_h[:, 0:1] > 0.5, dim=2)  # [B,1,H,W]
-            art_frame, _rates = generate_v2d_structural_missing_mask(
-                B, H, W, device, cfg.drop_prob,
-                seed=cfg.random_seed + epoch * 100000 + step * B,
-                valid_mask=allowed_all)
-            art_frame = art_frame * allowed_all  # [B,1,H,W]
-
-            art_mask = art_frame.unsqueeze(2).expand(B, C, Tin, H, W)
+            valid_mask_h_cpu = valid_mask_h[:, 0].cpu()  # [B,Tin,H,W]
+            art_mask_cpu = torch.zeros(B, Tin, H, W, dtype=torch.float32)
+            for t in range(Tin):
+                valid_t = valid_mask_h_cpu[:, t:t+1]  # [B,1,H,W]
+                # 该帧 batch 平均原始缺失率
+                orig_rate_mean = (1 - valid_t).float().mean()
+                # 人工缺失率 = 目标总缺失率 - 平均原始缺失率（补差额）
+                art_drop = max(0.0, cfg.drop_prob - orig_rate_mean.item())
+                if art_drop < 0.01:
+                    # 平均原始缺失已达标，该帧不加人工
+                    continue
+                art_t, _rates = generate_v2d_structural_missing_mask(
+                    B, H, W, torch.device("cpu"), art_drop,
+                    seed=cfg.random_seed + epoch * 100000 + step * B + t * 997,
+                    valid_mask=valid_t)
+                art_t = art_t * valid_t
+                # 个体原始缺失已达标的样本，清零人工 mask
+                orig_rate = (1 - valid_t).float().mean(dim=(1, 2, 3))  # [B]
+                skip = (orig_rate >= cfg.drop_prob).float().view(B, 1, 1, 1)
+                art_t = art_t * (1 - skip)
+                art_mask_cpu[:, t] = art_t[:, 0]
+            # 一次性搬回 GPU 并扩展到 C 通道
+            art_mask = art_mask_cpu.unsqueeze(1).expand(B, C, Tin, H, W).to(device)
 
             # 所有帧打人工缺失 + cue 填充（非观测区 hx 本身已是 0，乘 given 等价且安全）
             m_t = valid_mask_h * (1 - art_mask)
@@ -666,6 +717,10 @@ def train_joint(chain_mode=None):
                 pred_v = select_pred_v_series(
                     v_completed, hx, art_mask, resolve_mode(cfg))
                 pred_in = pred_v  # [B, 1, Tin, H, W]，"recon" 下会继续传递梯度到 G
+                if getattr(cfg, "joint_detach_pred", False):
+                    # w/o Joint（D 链路诊断口径）：补全损失仍更新 G/R，
+                    # 但预测损失只训练 P，不向补全前端反传梯度。
+                    pred_in = pred_in.detach()
 
                 pred_in_p = pred_in.permute(0, 2, 1, 3, 4).contiguous()
                 out_pred = P(pred_in_p)  # [B, Tout, 1, H, W]

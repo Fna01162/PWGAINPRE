@@ -24,7 +24,7 @@ if str(ROOT) not in sys.path:
 # OUT_DIR 同步分到 outputs/25d 子目录，避免新结果覆盖旧的 ckpt_*.pth / completed_*.npy。
 _dataset_tag = os.environ.get("PWGAIN_DATASET", "").strip().lower()
 if _dataset_tag == "25d":
-    DATA_DIR = ROOT / "dataset" / "split_32_25d"
+    DATA_DIR = ROOT / "dataset" / "split_32_25d_byday"
     OUT_DIR = COMPARE_DIR / "outputs" / "25d"
 else:
     DATA_DIR = ROOT / "dataset" / "split_32"
@@ -47,15 +47,15 @@ PAD_LEFT, PAD_RIGHT = 1, 2
 BAD_RAYS = [73, 74, 75]
 
 # 时间窗口
-INPUT_STEPS = 10
+INPUT_STEPS = 36
 # 预测未来长度 = max(MULTI_STEP_PREDICTIONS)（1 帧 ≈ 9 分钟）
-PRED_STEPS = 40
+PRED_STEPS = 36
 # 多步预测目标（实测单层帧间隔 ≈ 8.9 分钟，按 9 分钟折算）：
 #   1帧≈9min, 3帧≈27min, 7帧≈1.05h, 13帧≈1.95h, 27帧≈4.05h, 40帧≈6.00h
 # 前两档提供近期退化曲线，后四档对齐 1h/2h/4h/6h。
-MULTI_STEP_PREDICTIONS = [1, 3, 7, 13, 27, 40]
+MULTI_STEP_PREDICTIONS = [1, 4, 7, 14, 21, 36]  # 9min/36min/1h/2h/3h/5.3h
 # 各步长对应的小时数（仅用于标签显示，1 帧 ≈ 9 分钟）
-MULTI_STEP_HOURS = [0.15, 0.45, 1.05, 1.95, 4.05, 6.00]
+MULTI_STEP_HOURS = [0.15, 0.60, 1.05, 2.10, 3.15, 5.35]
 
 
 def step_label(step_frame=None, step_h=None):
@@ -79,7 +79,7 @@ RATES = [0.10, 0.30, 0.50]
 
 # 遮挡类型：structural = 结构楔缺失（复现 train.py _pure_structural_mask，
 # 真实场景口径）；sector = 原固定扇区（仅用于对照，已废弃为主口径）
-MASK_TYPE = "structural"
+MASK_TYPE = "mixed"   # sector=固定扇区 / structural=同位置全帧遮 / mixed=每帧独立随机wedges
 # 结构缺失率 = 评估遮挡率（预训练 drop_prob 同值，训练=评估分布）
 DROP_PROB = MAIN_RATE
 # 深度方法输入缺失区是否 cue 填充（train.py build_contextual_fusion 评估口径）
@@ -89,7 +89,7 @@ SEED = 42
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
 # 训练超参（默认值；各深度方法见 METHOD_LR / TUNE_LR_GRID）
-EPOCHS = 100
+EPOCHS = 100   # 基线从零训练，需要更多 epoch；配合早停（patience=5）
 BATCH_SIZE = 4
 LR = 2e-4
 # 非精调深度基线的推荐学习率（精调方法 SAITS/HESS 走 TUNE_LR_GRID 网格）。

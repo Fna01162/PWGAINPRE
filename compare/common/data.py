@@ -16,7 +16,7 @@ import numpy as np
 from untils.data import make_obs_rel, Normalizer
 from . import cfg
 from .masks import (
-    window_sector, window_seed, window_structural, window_train_structural,
+    window_sector, window_seed, window_structural, window_train_structural, window_mixed_structural,
 )
 
 _NORM = None
@@ -29,6 +29,10 @@ def _load_raw(split):
         "test": cfg.TEST_NPY,
     }[split]
     arr = np.load(path).astype(np.float32)
+    # [FIX] 数据是 90×125，统一 crop 到 85×125（与 untils.data 的 ORI_H/ORI_W 一致）
+    # 取前 85 行距离门；若需保留中间段可改为 arr[:, 3:88]
+    if arr.shape[1] > 85:
+        arr = arr[:, :85, :, :]
     obs, rel = make_obs_rel(arr, cfg.PHYS_CHANNELS)
     return arr[..., :cfg.PHYS_CHANNELS], obs, rel
 
@@ -38,6 +42,9 @@ def get_normalizer():
     global _NORM
     if _NORM is None:
         arr = np.load(cfg.TRAIN_NPY).astype(np.float32)
+        # [FIX] 与 _load_raw 一致，crop 到 85×125
+        if arr.shape[1] > 85:
+            arr = arr[:, :85, :, :]
         obs, _ = make_obs_rel(arr, cfg.PHYS_CHANNELS)
         _NORM = Normalizer("minmax", 99.5, cfg.PHYS_CHANNELS).fit(
             arr, obs)
@@ -75,7 +82,19 @@ def _cue_fill(clean, valid_w, art, target_t):
     return out.astype(np.float32)
 
 
-def build_windows(split, rate, limit=None):
+def iter_windows(split, rate, limit=None):
+    """逐窗口生成，避免一次性保留全量 x/x_cue/clean/y/valid。
+
+    每个窗口的字段与 build_windows 完全相同。补全/推理只需要顺序访问时
+    应优先使用本函数；训练需要随机访问才用 build_windows。
+    """
+    # [FIX] NaN 帧判断必须用原始 90 高数据（与主 SlidingWindowDataset 一致），
+    # 否则 crop 掉后 5 行 NaN 后，有效窗口数会从 95 虚增到 180。
+    _raw_path = {"train": cfg.TRAIN_NPY, "val": cfg.VAL_NPY, "test": cfg.TEST_NPY}[split]
+    _raw_arr = np.load(_raw_path).astype(np.float32)
+    frame_nan = ~np.isfinite(_raw_arr).all(axis=(1, 2, 3))  # [T] bool，原始 90 高判断
+    del _raw_arr
+
     phys, obs, rel = _load_raw(split)
     valid = (obs * rel).astype(np.float32)
 
@@ -89,8 +108,6 @@ def build_windows(split, rate, limit=None):
         n = min(n, int(limit))
 
     # [25d/多步] 剔除"历史帧含 NaN（切分隔离带）"的窗口，与主 SlidingWindowDataset 一致。
-    # pred_steps 很大时窗口更长，跨过 15 帧 NaN 隔离带的概率显著上升，不能把全 0 假帧当连续序列。
-    frame_nan = ~np.isfinite(phys).all(axis=(1, 2, 3))  # [T] bool，含 NaN=True
     if frame_nan.any():
         k = cfg.INPUT_STEPS
         cum = np.concatenate([[0], np.cumsum(frame_nan.astype(np.int64))])
@@ -99,7 +116,6 @@ def build_windows(split, rate, limit=None):
     else:
         win_idx = np.arange(n)
 
-    wins = []
     for i in win_idx:
         b = i + cfg.INPUT_STEPS
         clean = xn[i:b].copy()
@@ -107,12 +123,16 @@ def build_windows(split, rate, limit=None):
             art = window_train_structural(
                 valid[i:b], rate, window_seed(split, rate, i),
                 cfg.TARGET_FRAME)
+        elif cfg.MASK_TYPE == "mixed":
+            art = window_mixed_structural(
+                valid[i:b], rate, window_seed(split, rate, i),
+                cfg.TARGET_FRAME)
         else:
             art = window_sector(
                 valid[i:b], rate, window_seed(split, rate, i))
         x = np.where(art[..., None] > 0.5, 0.0, clean).astype(np.float32)
         x_cue = _cue_fill(clean, valid[i:b], art, cfg.TARGET_FRAME)
-        wins.append({
+        yield {
             "x": x,
             "x_cue": x_cue,
             "clean": clean.astype(np.float32),
@@ -120,8 +140,11 @@ def build_windows(split, rate, limit=None):
             "valid": valid[i:b],
             "y": phys[b:b + cfg.PRED_STEPS],
             "y_valid": valid[b:b + cfg.PRED_STEPS],
-        })
-    return wins
+        }
+
+
+def build_windows(split, rate, limit=None):
+    return list(iter_windows(split, rate, limit))
 
 
 def future_norm(window):

@@ -8,6 +8,7 @@
 """
 import argparse
 import csv
+import gc
 
 import numpy as np
 import torch
@@ -74,6 +75,15 @@ def train_pred(train_windows, comp_train, val_windows, comp_val, epochs,
                                      weights_only=True))
         p.eval()
         return p
+    if use_cache:
+        print(f"  [convlstm] 缓存未命中：需要 {done_path.name}，"
+              f"当前 --epochs={epochs}")
+        siblings = sorted(cfg.OUT_DIR.glob(
+            f"pred_ckpt_{method}_r{int(rate*100)}_e*.done"))
+        if siblings:
+            names = ", ".join(x.stem for x in siblings)
+            print(f"  [convlstm] 同率已有缓存：{names}；"
+                  "若需复用，请显式传对应的 --epochs")
 
     n = len(train_windows)
     print(f"  [convlstm] train={n}, val={len(val_windows)}")
@@ -198,6 +208,11 @@ def main():
         p = train_pred(train_windows, comp_train, val_windows, comp_val,
                        args.epochs, method, pred_rate,
                        use_cache=not args.no_cache)
+        # 预测器训练完成后立即释放训练/验证大数组；否则下一方法开始时会同时
+        # 保留上一方法的 train_windows 和新方法的补全数据，容易内存爆掉并无 traceback 退出。
+        del comp_train, comp_val, train_windows, val_windows
+        gc.collect()
+
         # 自回归预测未来 40 帧：[N, Tout, 85, 125]（归一化）
         pred = np.stack([
             predict_pred(p, w, comp_test[i])
@@ -230,6 +245,12 @@ def main():
             print(f"   {label}  MAE={m['MAE']:.4f} RMSE={m['RMSE']:.4f} "
                   f"MAPE={m['MAPE(%)']:.2f}% R2={m['R2']:.4f} "
                   f"W-HFF={m['W-HFF']:.4f} CC={m['CC']:.4f}")
+
+        # 每个方法结束后释放显存/内存，避免下一方法重复叠加。
+        del comp_test, p, pred
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     out = cfg.OUT_DIR / f"table4Y_downstream_{args.split}_{int(args.rate*100)}.csv"
     with open(out, "w", newline="", encoding="utf-8-sig") as f:

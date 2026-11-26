@@ -7,7 +7,7 @@ import numpy as np
 import torch
 
 from common import cfg
-from common.data import build_windows
+from common.data import build_windows, iter_windows
 from baselines import classic, nn_models, nn_trainer, gain
 
 CLASSIC = ["zero", "linear", "knn"]
@@ -143,7 +143,7 @@ def completed_v(method, split, rate=cfg.MAIN_RATE,
     if cache.exists() and not force:
         return np.load(cache)
 
-    windows = build_windows(split, rate, limit)
+    windows = iter_windows(split, rate, limit)
     if method in CLASSIC:
         comp = [_classic_run(method, w) for w in windows]
     else:
@@ -151,7 +151,10 @@ def completed_v(method, split, rate=cfg.MAIN_RATE,
         train_windows = build_windows("train", ckpt_rate, tl)
         val_windows = build_windows("val", ckpt_rate, cfg.VAL_EVAL_LIMIT)
         model = _get_model(method, train_windows, val_windows, epochs, ckpt_rate)
+        # 训练集/验证集用完即释放；推理窗口逐条生成，避免与训练数组内存叠加。
+        del train_windows, val_windows
         comp = [_infer(method, model, w) for w in windows]
+        del model
 
     arr = np.stack(comp).astype(np.float32)
     np.save(cache, arr)
