@@ -54,6 +54,11 @@ server_sync/
 # 实验结果表（论文用，本地保留）
 *.csv
 
+# 元数据 / 校验文件 / 完成标记（本地辅助文件，非代码）
+*.json
+*.sha256
+*.done
+
 # IDE 与缓存
 .idea/
 __pycache__/

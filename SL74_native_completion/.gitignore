@@ -1,0 +1,5 @@
+__pycache__/
+*.py[cod]
+dataset/
+outputs_single_v/
+compare_outputs/
