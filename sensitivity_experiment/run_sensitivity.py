@@ -17,6 +17,7 @@ G_best.pth，保证唯一变量是当前扫的这一个超参。
     python sensitivity_experiment/run_sensitivity.py --stages eval --force
 """
 import argparse
+import csv
 import itertools
 import os
 import subprocess
@@ -248,6 +249,33 @@ def load_results(env):
     return np.load(p, allow_pickle=True).item()
 
 
+def load_val_mae(env):
+    """读取训练日志里验证集多步平均预测 MAE 的最小值（越小越好）。
+
+    仅当训练已正常完成（joint_best.pth 存在）时才返回有效值，避免读到中断
+    训练留下的残档 csv。不存在/未完成/无有效值返回 None。
+    """
+    out = output_dir(env)
+    if not (out / "joint_best.pth").exists():
+        return None
+    p = out / "training_history.csv"
+    if not p.exists():
+        return None
+    best = None
+    with open(p, "r", encoding="utf-8") as f:
+        for row in csv.DictReader(f):
+            raw = (row.get("val_mae") or "").strip()
+            if not raw or raw in ("inf", "nan"):
+                continue
+            try:
+                v = float(raw)
+            except ValueError:
+                continue
+            if best is None or v < best:
+                best = v
+    return best
+
+
 def _step_keys(res):
     """结果里出现的预测步长（升序）。"""
     return sorted(int(k[4:]) for k in res
@@ -267,8 +295,9 @@ def avg_pred_mae(res):
 def run_bo(args, gain):
     """贝叶斯优化（Optuna TPE）：搜索小波高频/重建权重/λ_pred 最佳组合。
 
-    目标函数 = 一组参数 → 联合训练 + 多步评估 → 多步平均预测 MAE（越小越好）。
-    已跑过的组合通过 load_results 直接复用，不重复训练。
+    目标函数 = 一组参数 → 联合训练 → 验证集多步平均预测 MAE（越小越好）。
+    选参只在验证集上做，避免测试集泄露；最优组合确定后再补跑测试集评估供报告。
+    已训练完成的组合通过 load_val_mae 直接复用，不重复训练。
     """
     try:
         import optuna
@@ -286,35 +315,44 @@ def run_bo(args, gain):
             v = trial.suggest_float(key, spec["low"], spec["high"], log=True)
             combo_map[key] = f"{v:.6g}"
         env = build_grid_env(combo_map, args.dataset, gain)
-        res = load_results(env)
-        if res is None:
+        val_mae = load_val_mae(env)
+        if val_mae is None:
             try:
                 run_stage("joint", env, dry_run=False)
-                run_stage("eval", env, dry_run=False)
-                res = load_results(env)
+                val_mae = load_val_mae(env)
             except subprocess.CalledProcessError as e:
-                print(f"[bo] 训练/评估失败，返回 inf（dir={output_dir(env).name}）：{e}")
+                print(f"[bo] 训练失败，返回 inf（dir={output_dir(env).name}）：{e}")
                 return float("inf")
-        mae = avg_pred_mae(res)
         trial.set_user_attr("dir", output_dir(env).name)
-        if mae is None:
-            return float("inf")
-        return mae
+        return float("inf") if val_mae is None else val_mae
 
     study = optuna.create_study(direction="minimize")
     print(f"[bo] Optuna TPE | n_trials={args.n_trials} | "
-          f"目标=多步平均预测 MAE | dataset={args.dataset}")
+          f"目标=验证集多步平均预测 MAE | dataset={args.dataset}")
     study.optimize(objective, n_trials=args.n_trials)
 
     best = study.best_trial
     print("\n" + "=" * 78)
-    print(">>> 贝叶斯优化最优组合（按多步平均预测 MAE 最小）")
+    print(">>> 贝叶斯优化最优组合（按验证集多步平均预测 MAE 最小）")
     print(f"    λ_pred            = {best.params['lambda_pred']:.6g}")
     print(f"    联合重建权重       = {best.params['joint_recon_weight']:.6g}")
     print(f"    联合小波高频权重   = {best.params['joint_wavelet_weight']:.6g}")
-    print(f"    目标值（平均 MAE） = {best.value:.6f}")
+    print(f"    目标值（验证集平均 MAE） = {best.value:.6f}")
     print(f"    权重目录           = {best.user_attrs.get('dir', '')}")
     print("=" * 78)
+
+    # 选参只在验证集上做（无测试集泄露）；最优组合确定后补跑一次测试集评估，
+    # 作为论文最终报告的测试集指标。
+    best_env = build_grid_env(
+        {k: f"{best.params[k]:.6g}" for k in GRID_SPACE}, args.dataset, gain)
+    if load_results(best_env) is None:
+        print("\n[bo] 对最优组合补跑测试集评估（用于论文最终报告）...")
+        try:
+            run_stage("eval", best_env, dry_run=False)
+        except subprocess.CalledProcessError as e:
+            print(f"[bo] 最优组合测试集评估失败（dir={output_dir(best_env).name}）：{e}")
+    else:
+        print("\n[bo] 最优组合测试集评估结果已存在，跳过补跑")
 
     out_csv = ROOT / "sensitivity_experiment" / "bo_trials.csv"
     study.trials_dataframe().to_csv(out_csv, index=False, encoding="utf-8-sig")
