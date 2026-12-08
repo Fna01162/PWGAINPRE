@@ -46,8 +46,8 @@ PAD_TOP, PAD_BOTTOM = 3, 3
 PAD_LEFT, PAD_RIGHT = 1, 2
 BAD_RAYS = [73, 74, 75]
 
-# 时间窗口
-INPUT_STEPS = 36
+# 时间窗口（与主程序 config.py 的 input_steps=12 对齐，统一 Ours 与 baseline 对比口径）
+INPUT_STEPS = 12
 # 预测未来长度 = max(MULTI_STEP_PREDICTIONS)（1 帧 ≈ 9 分钟）
 PRED_STEPS = 36
 # 多步预测目标（实测单层帧间隔 ≈ 8.9 分钟，按 9 分钟折算）：

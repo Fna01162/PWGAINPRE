@@ -277,6 +277,15 @@ class Config:
         # 联合重建权重偏离默认值时加后缀，避免覆盖默认权重的结果（敏感性分析用）
         if getattr(self, "joint_recon_weight", 10.0) != 10.0:
             task_name += f"_rw{self.joint_recon_weight:g}"
+        # 预测输入口径 fill 进目录名，保证不同口径不覆盖（与 run_sensitivity.output_dir 对齐）
+        if os.environ.get("PWGAIN_PRED_INPUT", "").strip().lower() == "fill":
+            task_name += "_vfill"
+        # 小波高频损失权重进目录名，保证敏感性扫描不同取值不覆盖
+        _wave = float(os.environ.get("PWGAIN_JOINT_WAVE", "0") or 0)
+        if _wave > 0:
+            task_name += f"_wv{_wave:g}"
+            if os.environ.get("PWGAIN_JOINT_WAVE_HF", "1").strip().lower() not in ("0", "false", "no", "off"):
+                task_name += "_hf"
         self.output_dir = os.path.join(self.base_dir, "outputs_single_v", task_name)
         self.model_path = os.path.join(self.output_dir, "joint_best.pth")
         os.makedirs(self.output_dir, exist_ok=True)

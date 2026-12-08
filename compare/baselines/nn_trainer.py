@@ -152,9 +152,19 @@ def train_patch(name, windows, epochs, val_windows=None, lr=None,
             m = torch.tensor(np.stack([b[1] for b in batch]), device=device)
             tv = torch.tensor(np.stack([b[2] for b in batch]), device=device)
             art = torch.tensor(np.stack([b[3] for b in batch]), device=device)
-            pred = model(x, m, make_delta(m))
-            tv_v, art_v = tv[..., :n_v], art[..., :n_v]
-            loss = ((pred - tv_v) ** 2 * art_v).sum() / art_v.sum().clamp_min(1.0)
+            if name == "saits":
+                v_pred, imp, rec = model(x, m, make_delta(m))
+                tv_v = tv[..., :n_v]
+                art_v = art[..., :n_v]
+                mv = m[..., :n_v]
+                loss_imp = ((imp - tv_v) ** 2 * art_v).sum() / art_v.sum().clamp_min(1.0)
+                loss_rec = ((rec - tv_v) ** 2 * mv).sum() / mv.sum().clamp_min(1.0)
+                loss_out = ((v_pred - tv_v) ** 2 * art_v).sum() / art_v.sum().clamp_min(1.0)
+                loss = loss_imp + loss_rec + loss_out
+            else:
+                pred = model(x, m, make_delta(m))
+                tv_v, art_v = tv[..., :n_v], art[..., :n_v]
+                loss = ((pred - tv_v) ** 2 * art_v).sum() / art_v.sum().clamp_min(1.0)
             opt.zero_grad()
             loss.backward()
             opt.step()
@@ -189,7 +199,10 @@ def patch_infer(model, win, device=cfg.DEVICE):
             x, m, _clean, _art = _extract_patch(win, r, c, p, multi_channel=True)
             xt = torch.tensor(x[None], device=device)
             mt = torch.tensor(m[None], device=device)
-            pred = model(xt, mt, make_delta(mt))[0].cpu().numpy()
+            out = model(xt, mt, make_delta(mt))
+            if isinstance(out, tuple):
+                out = out[0]  # SAITS 返回 (v_pred, imp, rec)，取最终输出
+            pred = out[0].cpu().numpy()
             # 输出只有 V，直接还原成补丁
             v_pred = pred.reshape(t, p, p)
             acc[:, r:r + p, c:c + p] += v_pred * hann

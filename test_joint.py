@@ -20,6 +20,25 @@ import sys
 import types
 import platform
 
+
+def _install_safe_stdout():
+    """规避 Windows GBK 终端打印 emoji 时抛 UnicodeEncodeError 导致进程崩溃。"""
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+        return
+    except Exception:
+        pass
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except Exception:
+            pass
+
+
+_install_safe_stdout()
+
+
 import torch
 import numpy as np
 from tqdm import tqdm

@@ -1,5 +1,7 @@
 # -*- coding:utf-8 -*-
+import os
 import csv,random
+import platform
 from pathlib import Path
 import matplotlib.pyplot as plt
 import numpy as np
@@ -22,7 +24,51 @@ TARGET_CHANNEL=0
 
 def set_seed(seed):
     random.seed(seed);np.random.seed(seed);torch.manual_seed(seed);torch.cuda.manual_seed_all(seed)
-    torch.backends.cudnn.deterministic=True;torch.backends.cudnn.benchmark=False
+    # [速度] 固定输入形状下让 cuDNN 自动挑选最快卷积算法。random seed 已保证
+    # 可复现；需要严格 bit 级复现时设 PWGAIN_CUDNN_DETERMINISTIC=1、PWGAIN_CUDNN_BENCHMARK=0。
+    torch.backends.cudnn.benchmark = os.environ.get(
+        "PWGAIN_CUDNN_BENCHMARK", "1").strip().lower() not in ("0", "false", "no")
+    torch.backends.cudnn.deterministic = os.environ.get(
+        "PWGAIN_CUDNN_DETERMINISTIC", "0").strip().lower() in ("1", "true", "yes")
+
+
+def _make_loader(dataset, batch_size, shuffle, num_workers, drop_last=False):
+    """统一构造 DataLoader；num_workers>0 时开启 pin_memory 与 persistent_workers。"""
+    return torch.utils.data.DataLoader(
+        dataset,
+        batch_size=batch_size,
+        shuffle=shuffle,
+        num_workers=num_workers,
+        pin_memory=(num_workers > 0),
+        persistent_workers=(num_workers > 0),
+        drop_last=drop_last,
+    )
+
+
+def _resolve_num_workers(dataset, batch_size, num_workers):
+    """确定 num_workers；多进程不可用时自动回退 0。
+
+    服务器(Linux) 上多进程可并行读数据与归一化，显著提速；Windows 的
+    DataLoader 多进程依赖 shm.dll，部分环境会启动即崩，这里用「构造 loader +
+    取一个 batch」做一次探测，失败则回退 0，并支持用环境变量
+    PWGAIN_NUM_WORKERS 覆盖。
+    """
+    nw = int(os.environ.get("PWGAIN_NUM_WORKERS", str(num_workers)))
+    if nw <= 0:
+        return 0
+    try:
+        probe = _make_loader(dataset, batch_size, True, nw)
+        it = iter(probe)
+        try:
+            next(it)
+        finally:
+            if hasattr(it, "_shutdown_workers"):
+                it._shutdown_workers()
+        return nw
+    except Exception as e:
+        print(f"⚠️  num_workers={nw} 不可用（{type(e).__name__}: {e}），回退为 0")
+        return 0
+
 
 def fit_normalizer(train_npy,method,clip,phys_channels):
     arr=np.load(train_npy);obs,_=make_obs_rel(arr,phys_channels)
@@ -224,8 +270,11 @@ def main():
     print(f"设备={device},time_steps={cfg.time_steps},batch={cfg.batch_size}");print(f"原始尺寸={ORI_H}x{ORI_W},模型尺寸={PAD_H}x{PAD_W}");print("目标：只生成V，CNR/SW/Skew作为条件输入。")
     norm=fit_normalizer(cfg.train_npy,cfg.normalize,cfg.clip_percentile,cfg.phys_channels)
     train_ds=build_dataset(cfg.train_npy,norm,cfg);val_ds=build_dataset(cfg.val_npy,norm,cfg)
-    train_loader=DataLoader(train_ds,batch_size=cfg.batch_size,shuffle=True,drop_last=True,num_workers=0)
-    val_loader=DataLoader(val_ds,batch_size=cfg.batch_size,shuffle=False,num_workers=0)
+    effective_num_workers = _resolve_num_workers(train_ds, cfg.batch_size, cfg.num_workers)
+    if platform.system() == 'Windows' and effective_num_workers == 0 and cfg.num_workers > 0:
+        print(f"⚠️  Windows 系统检测到，num_workers 从 {cfg.num_workers} 强制设为 0（避免 DLL 加载错误）")
+    train_loader=_make_loader(train_ds,cfg.batch_size,True,effective_num_workers,drop_last=True)
+    val_loader=_make_loader(val_ds,cfg.batch_size,False,effective_num_workers)
     G=build_generator(cfg).to(device);D=PatchGANDiscriminator(2,16).to(device);init_weights(G);init_weights(D);R=build_refiner(cfg)
     if R is not None:R=R.to(device);init_weights(R)
     try:print_model_stats(G,D,R) if R is not None else print_model_stats(G,D)

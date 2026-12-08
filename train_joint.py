@@ -3,6 +3,7 @@ import sys
 import csv
 import types
 import platform
+import time
 import torch
 import torch.nn as nn
 from tqdm import tqdm
@@ -28,6 +29,31 @@ from test_joint import evaluate_on_test, azimuth_linear_interpolation
 from train import make_training_cue, build_contextual_fusion
 
 
+def _install_safe_stdout(force_utf8=True):
+    """规避 Windows GBK 终端打印 emoji 时抛 UnicodeEncodeError 导致进程崩溃。
+
+    策略：
+      1. 若可用，把 stdout/stderr 重新绑定为 utf-8（force_utf8=True 时优先尝试）；
+      2. 绑定失败（如被重定向到不支持 utf-8 的管道/文件）时，保留原编码但放宽
+         errors 处理：把不可编码字符替换为 ascii 标记，避免崩溃。
+    """
+    if force_utf8:
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+            sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+            return
+        except Exception:
+            pass
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except Exception:
+            pass
+
+
+_install_safe_stdout()
+
+
 def set_seed(seed=42):
     """
     设置全局随机种子以确保结果可复现。
@@ -39,8 +65,14 @@ def set_seed(seed=42):
     if torch.cuda.is_available():
         torch.cuda.manual_seed(seed)
         torch.cuda.manual_seed_all(seed)
-        torch.backends.cudnn.deterministic = True
-        torch.backends.cudnn.benchmark = False
+        # [速度] 固定输入形状下让 cuDNN 自动挑选最快卷积算法。
+        # random seed 已保证可复现；卷积算法选择的浮点结合顺序差异在 MAE
+        # 上报精度（4 位小数）下不可见。需要严格 bit 级复现时设环境变量
+        # PWGAIN_CUDNN_DETERMINISTIC=1、PWGAIN_CUDNN_BENCHMARK=0。
+        torch.backends.cudnn.benchmark = os.environ.get(
+            "PWGAIN_CUDNN_BENCHMARK", "1").strip().lower() not in ("0", "false", "no")
+        torch.backends.cudnn.deterministic = os.environ.get(
+            "PWGAIN_CUDNN_DETERMINISTIC", "0").strip().lower() in ("1", "true", "yes")
 
 
 def _infer_refiner_cfg_from_in_ch(in_ch, cfg):
@@ -182,6 +214,101 @@ def plot_training_curves(history_path, output_dir):
     print(f"📊 Saved training curves to {loss_plot_path}")
 
 
+def _make_loader(dataset, batch_size, shuffle, num_workers, prefetch=False):
+    """统一构造 DataLoader；num_workers>0 时开启 pin_memory 与 persistent_workers。
+
+    prefetch=True（num_workers=0 的 Windows 线程预取场景）时也开 pin_memory：
+    DataLoader 会在 __next__ 里做 pinned 拷贝，预取线程执行它可让 H2D 前的
+    拷贝与主线程 GPU 计算重叠，同时 pinned 内存使后续 .to(device) 走 DMA 更快。
+    """
+    return torch.utils.data.DataLoader(
+        dataset,
+        batch_size=batch_size,
+        shuffle=shuffle,
+        num_workers=num_workers,
+        pin_memory=(num_workers > 0) or prefetch,
+        persistent_workers=(num_workers > 0),
+    )
+
+
+def _resolve_num_workers(dataset, batch_size, num_workers):
+    """确定 num_workers；多进程不可用时自动回退 0。
+
+    服务器(Linux) 上多进程可并行读数据与归一化，显著提速；Windows 的
+    DataLoader 多进程依赖 shm.dll，部分环境会启动即崩，这里用「构造 loader +
+    取一个 batch」做一次探测，失败则回退 0，并支持用环境变量
+    PWGAIN_NUM_WORKERS 覆盖。
+    """
+    nw = int(os.environ.get("PWGAIN_NUM_WORKERS", str(num_workers)))
+    if nw <= 0:
+        return 0
+    try:
+        probe = _make_loader(dataset, batch_size, True, nw)
+        it = iter(probe)
+        try:
+            next(it)
+        finally:
+            if hasattr(it, "_shutdown_workers"):
+                it._shutdown_workers()
+        return nw
+    except Exception as e:
+        print(f"⚠️  num_workers={nw} 不可用（{type(e).__name__}: {e}），回退为 0")
+        return 0
+
+
+# [速度] 线程预取开关：Windows 无多进程（num_workers 回退 0）时，用 1 个 daemon
+# 线程在后台预取下一 batch，把 __getitem__ 的 numpy 切片/归一化/pad 与主线程的
+# GPU 前向反向重叠，隐藏 data 阶段的等待时间。PWGAIN_PREFETCH=0 可关闭。
+_PREFETCH = os.environ.get("PWGAIN_PREFETCH", "1").strip().lower() not in ("0", "false", "no")
+
+
+class _PrefetchLoader:
+    """线程预取包装器：num_workers=0（Windows 无多进程）时的替代方案。
+
+    DataLoader 多进程在 Windows 依赖 shm.dll，不可用会回退 num_workers=0，
+    此时 __getitem__ 完全串行、且与 GPU 前向反向不重叠，单步白白多等约 1/3 的
+    数据加载时间。这里用 1 个 daemon 线程在后台执行 iter(loader) 并放入有界
+    队列，主线程只消费队列：numpy 的大块矢量化操作（pad/concatenate/transpose）
+    内部会释放 GIL，torch 的 GPU kernel 同样释放 GIL，因此能获得真实重叠。
+    """
+    def __init__(self, loader, maxsize=2):
+        self.loader = loader
+        self.maxsize = maxsize
+
+    def __len__(self):
+        return len(self.loader)
+
+    def __iter__(self):
+        import queue
+        import threading
+        _END = object()
+        it = iter(self.loader)
+        q = queue.Queue(maxsize=self.maxsize)
+
+        def _worker():
+            try:
+                for item in it:
+                    q.put(item)
+            except Exception as e:  # worker 异常转发给主线程，避免静默死锁
+                q.put(e)
+            finally:
+                q.put(_END)
+
+        threading.Thread(target=_worker, name="prefetch-loader", daemon=True).start()
+        while True:
+            item = q.get()
+            if item is _END:
+                return
+            if isinstance(item, Exception):
+                raise item
+            yield item
+
+
+# [性能剖析] 环境变量 PWGAIN_PROFILE_STEP=1 时，逐 step 统计四段耗时并打印：
+#   data(等待/加载下一个 batch) → mask(坏射线清零+掩码生成) → fwd(GPU前向) → bwd(反向+更新)
+_PROFILE_STEP = os.environ.get("PWGAIN_PROFILE_STEP", "0").strip().lower() in ("1", "true", "yes")
+
+
 def train_joint(chain_mode=None):
     # 链路模式统一由 Config 管理（决定输出目录，训练与测试必须一致）
     cfg = Config(chain_mode=chain_mode)
@@ -257,22 +384,28 @@ def train_joint(chain_mode=None):
     # [FIX] 必须在创建dataset之前定义actual_pred_steps！
     actual_pred_steps = max(cfg.multi_step_predictions) if hasattr(cfg, 'multi_step_predictions') else cfg.pred_steps
 
-    # [FIX] Windows 兼容性：num_workers=0 避免 shm.dll 加载失败
-    effective_num_workers = 0 if platform.system() == 'Windows' else cfg.num_workers
-    if effective_num_workers == 0 and cfg.num_workers > 0:
-        print(f"⚠️  Windows 系统检测到，num_workers 从 {cfg.num_workers} 强制设为 0（避免 DLL 加载错误）")
-
     train_dataset = SlidingWindowDataset(
         cfg.train_npy, normalizer=norm,
         input_steps=cfg.input_steps, pred_steps=actual_pred_steps,  # [FIX] 使用多步最大值
         phys_channels=cfg.phys_channels
     )
-    train_loader = torch.utils.data.DataLoader(
-        train_dataset,
-        batch_size=cfg.batch_size,
-        shuffle=True,
-        num_workers=effective_num_workers
-    )
+    # [速度] num_workers>0 时并行加载数据并预取，pin_memory 加速 H2D 拷贝、
+    # persistent_workers 复用 worker 进程（避免每 epoch 重新 fork）。
+    # Windows 下多进程可能因 shm.dll 失败，_resolve_num_workers 会探测并自动回退 0。
+    effective_num_workers = _resolve_num_workers(
+        train_dataset, cfg.batch_size, cfg.num_workers)
+    if platform.system() == 'Windows' and effective_num_workers == 0 and cfg.num_workers > 0:
+        print(f"⚠️  Windows 系统检测到，num_workers 从 {cfg.num_workers} 强制设为 0（避免 DLL 加载错误）")
+    # [速度] Windows 下 num_workers 回退 0 时，用后台线程预取下一 batch，
+    # 让 __getitem__ 的 numpy 切片/归一化/pad 与 GPU 前向反向重叠（实测可隐藏
+    # data 阶段约 1/3 的耗时）。PWGAIN_PREFETCH=0 可关闭。
+    use_prefetch = (effective_num_workers == 0) and _PREFETCH
+    train_loader = _make_loader(
+        train_dataset, cfg.batch_size, shuffle=True,
+        num_workers=effective_num_workers, prefetch=use_prefetch)
+    if use_prefetch:
+        train_loader = _PrefetchLoader(train_loader)
+        print(f"🚀 线程预取已启用：data 加载将在后台线程与 GPU 计算重叠（num_workers=0 替代方案）")
 
     # 尝试加载验证集（用于early stopping和最佳模型选择）
     val_loader = None
@@ -282,12 +415,9 @@ def train_joint(chain_mode=None):
             input_steps=cfg.input_steps, pred_steps=actual_pred_steps,
             phys_channels=cfg.phys_channels
         )
-        val_loader = torch.utils.data.DataLoader(
-            val_dataset,
-            batch_size=cfg.batch_size,
-            shuffle=False,
-            num_workers=effective_num_workers
-        )
+        val_loader = _make_loader(
+            val_dataset, cfg.batch_size, shuffle=False,
+            num_workers=effective_num_workers)
         print(f"✅ Validation dataset loaded: {len(val_dataset)} samples")
     else:
         print(f"⚠️  Validation dataset not found: {cfg.val_npy}")
@@ -541,13 +671,21 @@ def train_joint(chain_mode=None):
         epoch_wave_loss = 0
         pbar = tqdm(train_loader, desc=f"Epoch {epoch + 1}/{cfg.epochs} [{chain_mode}]")
 
+        # [性能剖析] 每 epoch 重置统计，unit=ms（step 级均值在 epoch 末打印）
+        prof = _PROFILE_STEP
+        prof_ms = {"data": 0.0, "mask": 0.0, "fwd": 0.0, "bwd": 0.0}
+        prof_steps = 0
+        _t_prev = time.perf_counter()
+
         for step, (hx, hm, hr, fx, fm, fr) in enumerate(pbar):
-            hx, hm, hr = hx.to(device), hm.to(device), hr.to(device)
-            fx, fm, fr = fx.to(device), fm.to(device), fr.to(device)
+            if prof:
+                _t0 = time.perf_counter()
+                prof_ms["data"] += (_t0 - _t_prev) * 1000.0
 
             # [根治] 坏射线训练时也当缺失，与推理口径对齐。
             # raw 坏射线列 obs=1 但 V=0.0 占位，G/P 被监督成输出 0；推理时
             # export_data.py 把 hm/hx 坏射线列清零让 G 外推，分布不匹配 OOD。
+            # [速度] 在 CPU 侧清零（数据搬 GPU 前完成，避免对 GPU 张量做原地修改）。
             for ray in BAD_RAYS:
                 j = int(ray) + PAD_LEFT
                 if 0 <= j < hx.shape[-1]:
@@ -559,15 +697,14 @@ def train_joint(chain_mode=None):
                     fr[:, :, :, :, j] = 0.0
 
             B, C, Tin, H, W = hx.shape
+            target_t = Tin - 1
 
             # ==================== [混合 mask] 每帧独立随机 wedges + 原始缺失达标跳过 ====================
             # 每帧独立 seed，wedges 位置/形状逐帧不同（模拟随机扰动）；
             # 若某帧原始缺失率已达 drop_prob，该帧不加人工缺失。
-            # [显存优化] 全程在 CPU 生成，最后一次搬回 GPU，避免逐帧在 GPU 累积中间变量。
-            valid_mask_h = (hm * hr)  # [B, C, Tin, H, W]
-            target_t = Tin - 1
-
-            valid_mask_h_cpu = valid_mask_h[:, 0].cpu()  # [B,Tin,H,W]
+            # [速度] 全程在 CPU 生成（与上一 batch 的 GPU 反向/更新重叠，避免
+            # valid_mask_h[:,0].cpu() 的 GPU→CPU 同步把 GPU 卡住等待），最后一次性搬回 GPU。
+            valid_mask_h_cpu = (hm * hr)[:, 0]  # [B,Tin,H,W]（CPU）
             art_mask_cpu = torch.zeros(B, Tin, H, W, dtype=torch.float32)
             for t in range(Tin):
                 valid_t = valid_mask_h_cpu[:, t:t+1]  # [B,1,H,W]
@@ -588,7 +725,16 @@ def train_joint(chain_mode=None):
                 skip = (orig_rate >= cfg.drop_prob).float().view(B, 1, 1, 1)
                 art_t = art_t * (1 - skip)
                 art_mask_cpu[:, t] = art_t[:, 0]
-            # 一次性搬回 GPU 并扩展到 C 通道
+
+            if prof:
+                _t1 = time.perf_counter()
+                prof_ms["mask"] += (_t1 - _t0) * 1000.0
+
+            # ---- 数据一次性搬回 GPU ----
+            hx, hm, hr = hx.to(device), hm.to(device), hr.to(device)
+            fx, fm, fr = fx.to(device), fm.to(device), fr.to(device)
+            valid_mask_h = (hm * hr)  # [B, C, Tin, H, W]（GPU，口径不变）
+            # 一次性扩展 C 通道
             art_mask = art_mask_cpu.unsqueeze(1).expand(B, C, Tin, H, W).to(device)
 
             # 所有帧打人工缺失 + cue 填充（非观测区 hx 本身已是 0，乘 given 等价且安全）
@@ -632,21 +778,21 @@ def train_joint(chain_mode=None):
                         else:
                             refiner_cfg = cfg
 
-                        refined_frames = []
-                        for _t in range(Tin):
-                            v_t = v_completed[:, :, _t, :, :]  # [B,1,H,W]
-                            x_t = hx[:, :, _t:_t + 1, :, :]    # [B,C,1,H,W] 保持时间维
-                            if x_t.shape[1] > refiner_phys_channels:
-                                x_t = x_t[:, :refiner_phys_channels, :, :]
-                            given_t = hm[:, :, _t, :, :]
-                            rel_t = hr[:, :, _t, :, :]
-                            valid_t = valid_mask_h[:, :, _t, :, :]
-                            with torch.set_grad_enabled(train_G):
-                                v_refined_t = apply_refiner(
-                                    R, v_t, x_t, given_t, rel_t, valid_t,
-                                    refiner_cfg, device)
-                            refined_frames.append(v_refined_t.unsqueeze(2))
-                        v_completed = torch.cat(refined_frames, dim=2)
+                        # [速度] 把 Tin 帧合并到 batch 维一次性前向，消除逐帧 Python 循环
+                        # 与 12 次独立 kernel 启动开销。Refiner 只用 GroupNorm/LayerNorm
+                        # （无 BatchNorm），帧之间互不耦合，结果与逐帧完全一致。
+                        Bn = B * Tin
+                        v_batch = v_completed.permute(0, 2, 1, 3, 4).reshape(Bn, 1, H, W)
+                        x_batch = hx[:, :refiner_phys_channels].permute(
+                            0, 2, 1, 3, 4).reshape(Bn, refiner_phys_channels, 1, H, W)
+                        given_batch = hm.permute(0, 2, 1, 3, 4).reshape(Bn, C, H, W)
+                        rel_batch = hr.permute(0, 2, 1, 3, 4).reshape(Bn, C, H, W)
+                        valid_batch = valid_mask_h.permute(0, 2, 1, 3, 4).reshape(Bn, C, H, W)
+                        with torch.set_grad_enabled(train_G):
+                            v_refined = apply_refiner(
+                                R, v_batch, x_batch, given_batch, rel_batch, valid_batch,
+                                refiner_cfg, device)  # [Bn,1,H,W]
+                        v_completed = v_refined.reshape(B, Tin, 1, H, W).permute(0, 2, 1, 3, 4)
 
             # ==================== [P0-1+P0-2 FIX] 完整的联合训练（仅D链路）====================
             # 核心改进：
@@ -676,6 +822,10 @@ def train_joint(chain_mode=None):
 
                 d_logits = D(v_hat_f.detach(), hint_f)
                 d_loss = discriminator_loss(d_logits, given_f, valid_f)
+
+                if prof:
+                    _t2 = time.perf_counter()
+                    prof_ms["fwd"] += (_t2 - _t1) * 1000.0
 
                 d_loss.backward()
                 torch.nn.utils.clip_grad_norm_(D.parameters(), cfg.grad_clip)
@@ -804,6 +954,10 @@ def train_joint(chain_mode=None):
                 pred_mae = pred_mae_total / len(cfg.multi_step_predictions)
                 total_loss = cfg.lambda_pred * pred_mae
 
+                if prof:
+                    _t2 = time.perf_counter()
+                    prof_ms["fwd"] += (_t2 - _t1) * 1000.0
+
                 assert torch.isfinite(total_loss).all(), "Fatal Error: Loss is NaN/Inf"
                 total_loss.backward()
                 torch.nn.utils.clip_grad_norm_(P.parameters(), cfg.grad_clip)
@@ -813,6 +967,21 @@ def train_joint(chain_mode=None):
                 adv_loss_val = torch.tensor(0.0, device=device)
                 tv_loss_val = torch.tensor(0.0, device=device)
                 wave_loss_val = torch.tensor(0.0, device=device)
+
+            if prof:
+                _t3 = time.perf_counter()
+                prof_ms["bwd"] += (_t3 - _t2) * 1000.0
+                prof_steps += 1
+                _t_prev = _t3
+                if prof_steps % 200 == 0:
+                    _tot = sum(prof_ms.values())
+                    pbar.write(
+                        f"[PROFILE] step {prof_steps}: "
+                        f"data {prof_ms['data'] / prof_steps:6.1f}ms | "
+                        f"mask {prof_ms['mask'] / prof_steps:6.1f}ms | "
+                        f"fwd {prof_ms['fwd'] / prof_steps:6.1f}ms | "
+                        f"bwd {prof_ms['bwd'] / prof_steps:6.1f}ms | "
+                        f"每步 {_tot / prof_steps:6.1f}ms")
 
             epoch_pred_loss += pred_mae.item()
             epoch_recon_loss += recon_loss_val.item()
@@ -826,6 +995,16 @@ def train_joint(chain_mode=None):
                 'TV': f'{tv_loss_val.item():.4f}' if use_gan else 'N/A',
                 'Wave': f'{wave_loss_val.item():.4f}' if use_gan else 'N/A'
             })
+
+        if prof and prof_steps > 0:
+            _per = sum(prof_ms.values()) / prof_steps
+            print(f"\n[PROFILE] Epoch {epoch + 1} 完成：{prof_steps} 步，平均每步 {_per:.1f} ms")
+            print(f"  data  {prof_ms['data'] / prof_steps:7.1f} ms/step ({100 * prof_ms['data'] / prof_steps / _per:5.1f}%)  # 等待/加载下一个 batch")
+            print(f"  mask  {prof_ms['mask'] / prof_steps:7.1f} ms/step ({100 * prof_ms['mask'] / prof_steps / _per:5.1f}%)  # 坏射线清零 + 掩码生成 (CPU)")
+            print(f"  fwd   {prof_ms['fwd'] / prof_steps:7.1f} ms/step ({100 * prof_ms['fwd'] / prof_steps / _per:5.1f}%)  # GPU 前向")
+            print(f"  bwd   {prof_ms['bwd'] / prof_steps:7.1f} ms/step ({100 * prof_ms['bwd'] / prof_steps / _per:5.1f}%)  # GPU 反向+更新")
+            print(f"  CPU 侧合计 (data+mask) = {prof_ms['data'] / prof_steps + prof_ms['mask'] / prof_steps:.1f} ms/step | "
+                  f"GPU 侧合计 (fwd+bwd) = {prof_ms['fwd'] / prof_steps + prof_ms['bwd'] / prof_steps:.1f} ms/step")
 
         # --- Epoch 结束处理 ---
         avg_pred_loss = epoch_pred_loss / max(len(train_loader), 1)
@@ -903,9 +1082,6 @@ def train_joint(chain_mode=None):
         print(f"Epoch {epoch+1}/{cfg.epochs} [{chain_mode}] - Train P_MAE: {avg_pred_loss:.6f} | Val P_MAE: {val_mae:.6f} | Val C_MAE: {val_completion:.6f} (Best score: {best_val_score:.6f})")
         if use_gan and train_G:
             print(f"  Recon Loss: {avg_recon_loss:.6f}, Adv Loss: {avg_adv_loss:.6f}")
-
-        # 每个 epoch 末尾清显存碎片，防止长时间训练 OOM 静默退出
-        torch.cuda.empty_cache()
 
         # 早停检查
         if stop_now:

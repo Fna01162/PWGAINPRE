@@ -105,30 +105,55 @@ class SAITSBlock(nn.Module):
         self.drop = nn.Dropout(dropout)
 
     def forward(self, x):
-        a, _ = self.attn(x, x, x, need_weights=False)
+        t = x.shape[1]
+        # DMSA：对角线掩码，禁止每个时间帧直接关注自身，迫使跨帧聚合信息
+        attn_mask = torch.eye(t, dtype=torch.bool, device=x.device)
+        a, _ = self.attn(x, x, x, attn_mask=attn_mask, need_weights=False)
         x = self.ln1(x + self.drop(a))
         x = self.ln2(x + self.drop(self.ff(x)))
         return x
 
 
 class SAITS(nn.Module):
-    """n_v 为补全目标（V）维度，n_in 为输入总维度（V+条件）。"""
+    """n_v 为补全目标（V）维度，n_in 为输入总维度（V+条件）。
+
+    对齐原论文核心机制：两个 DMSA 块（插补 + 重建）的可学习加权组合，
+    训练时用插补损失 + 重建损失 + 最终输出损失联合优化。
+    forward 返回 (v_pred, imp, rec)。
+    """
 
     def __init__(self, n_v, n_in=None, n_heads=4, d_ff=128, dropout=0.1):
         super().__init__()
         n_in = n_in or n_v
         self.n_v = n_v
-        self.b1 = SAITSBlock(n_in, n_heads, d_ff, dropout)
-        self.b2 = SAITSBlock(n_in, n_heads, d_ff, dropout)
-        self.head = nn.Linear(n_in, n_v)
+        self.b1 = SAITSBlock(n_in, n_heads, d_ff, dropout)   # 插补块
+        self.b2 = SAITSBlock(n_in, n_heads, d_ff, dropout)   # 重建块
+        self.head_imp = nn.Linear(n_in, n_v)
+        self.head_rec = nn.Linear(n_in, n_v)
+        self.head_beta = nn.Linear(n_in, n_v)
 
     def forward(self, x, m, delta=None):
-        h1 = self.b1(x * m)
-        z1 = m * x + (1 - m) * h1
-        h2 = self.b2(z1)
-        v_pred = torch.tanh(self.head(h2))
         xv, mv = x[..., :self.n_v], m[..., :self.n_v]
-        return mv * xv + (1 - mv) * v_pred
+
+        # 第一个 DMSA 块：插补（从观测信息推断缺失值）
+        h1 = self.b1(x * m)
+        imp = torch.tanh(self.head_imp(h1))
+
+        # 用插补结果填满缺失 V，构造完整序列喂给第二个块
+        z1_v = mv * xv + (1 - mv) * imp
+        z1 = torch.cat([z1_v, x[..., self.n_v:]], dim=-1)
+
+        # 第二个 DMSA 块：重建（在插补后的完整序列上继续学习）
+        h2 = self.b2(z1)
+        rec = torch.tanh(self.head_rec(h2))
+
+        # 可学习加权组合
+        beta = torch.sigmoid(self.head_beta(h2))
+        combined = beta * imp + (1 - beta) * rec
+
+        # 最终输出：观测位置保持原值，缺失位置用组合结果
+        v_pred = mv * xv + (1 - mv) * combined
+        return v_pred, imp, rec
 
 
 # ============================ 网格 MemoryUNet ============================
@@ -152,15 +177,24 @@ class MaskAwareConv2d(nn.Module):
 
         xp = F.pad(x * m, (self.pad, self.pad, self.pad, self.pad))
         mp = F.pad(m, (self.pad, self.pad, self.pad, self.pad))
-        y = self.conv(xp)
+        # 无偏置卷积：偏置不参与掩码归一化，避免有效像素少时偏置被 scale 放大
+        y = F.conv2d(
+            xp, self.conv.weight, None,
+            self.conv.stride, self.conv.padding,
+            self.conv.dilation, self.conv.groups,
+        )
         valid = F.conv2d(
             mp,
             torch.ones(1, 1, self.k, self.k, device=x.device),
             stride=self.stride,
         )
-        scale = (self.k * self.k) / valid.clamp(min=1.0)
+        valid_mask = (valid > 0).float()
+        # 完全无效的卷积窗口输出 0（而非把偏置放大），mask 同步置 0
+        scale = (self.k * self.k) / valid.clamp(min=1.0) * valid_mask
         y = y * scale
-        return self.act(y), (valid > 0).float()
+        if self.conv.bias is not None:
+            y = y + self.conv.bias.view(1, -1, 1, 1) * valid_mask
+        return self.act(y), valid_mask
 
 
 class MemoryUNet(nn.Module):
