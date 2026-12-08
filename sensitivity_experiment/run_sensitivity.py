@@ -50,7 +50,9 @@ PARAMS = {
     "input_steps": {
         "label": "输入窗口长度 Tin",
         "env_key": "PWGAIN_INPUT_STEPS",
-        "values": ["24", "36", "48"],
+        # [FIX OOM] 25d 数据按天切分且 1 帧≈9min：Tin=6/12/18/24 覆盖约 1h/2h/2.7h/3.6h，
+        # 既保留充足有效窗口、贴合 16GB 显存上限，又与 BO/Grid 默认口径 Tin=12 严格一致。
+        "values": ["6", "12", "18", "24"],
         "default": "12",
     },
     "multi_step": {
@@ -93,9 +95,10 @@ BO_SPACE = {
 BASE_ENV = {
     "PYTHONUTF8": "1",
     "PYTHONIOENCODING": "utf-8",
-    # [FIX P1-4] 与 config.py 及单因素默认值严格对齐（Tin=36, batch=4），避免 bo/grid 与 single 口径分裂
-    "PWGAIN_INPUT_STEPS": "36",
-    "PWGAIN_BATCH_SIZE": "4",
+    # [FIX OOM] 单因素、网格与 BO 统一用 Tin=12、batch=2（兼顾 16GB 显存与 25d 有效窗口数，无口径分裂）
+    "PWGAIN_INPUT_STEPS": "12",
+    "PWGAIN_BATCH_SIZE": "2",
+    "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
     "PWGAIN_PRED_INPUT": "fill",
     "PWGAIN_JOINT_WAVE": "0.1",
     "PWGAIN_JOINT_WAVE_HF": "1",
@@ -140,7 +143,15 @@ def resolve_gain_pretrain(dataset):
     return cands[0]
 
 
-def build_env(param_key, value, dataset, gain_pretrain, extra_env=None):
+def _safe_batch_for_tin(tin):
+    """按输入窗口长度自动匹配安全 batch_size，避免长窗口在 16GB 显卡上 OOM。"""
+    tin = int(tin)
+    if tin >= 24:
+        return "1"
+    return "2"
+
+
+def build_env(param_key, value, dataset, gain_pretrain):
     env = os.environ.copy()
     for key in CLEAN_ENV:
         env.pop(key, None)
@@ -151,14 +162,12 @@ def build_env(param_key, value, dataset, gain_pretrain, extra_env=None):
     env["PWGAIN_GAIN_PRETRAIN"] = str(gain_pretrain)
     for key, spec in PARAMS.items():
         env[spec["env_key"]] = value if key == param_key else spec["default"]
-    if extra_env:
-        env.update(extra_env)
-    # CUDA_VISIBLE_DEVICES 交给终端/系统决定：脚本强行指定卡号在单卡机上会触发
-    # CUDA error: invalid device ordinal。需要绑卡请在终端显式设置。
+    # [FIX OOM] Tin>=24 时自动降 batch_size=1，防止 3D UNet + Refiner + ConvLSTM 显存溢出
+    env["PWGAIN_BATCH_SIZE"] = _safe_batch_for_tin(env.get("PWGAIN_INPUT_STEPS", "12"))
     return env
 
 
-def build_grid_env(combo, dataset, gain_pretrain, extra_env=None):
+def build_grid_env(combo, dataset, gain_pretrain):
     env = os.environ.copy()
     for key in CLEAN_ENV:
         env.pop(key, None)
@@ -169,37 +178,27 @@ def build_grid_env(combo, dataset, gain_pretrain, extra_env=None):
     env["PWGAIN_GAIN_PRETRAIN"] = str(gain_pretrain)
     for key, spec in GRID_SPACE.items():
         env[spec["env_key"]] = combo[key]
-    if extra_env:
-        env.update(extra_env)
     return env
 
 
 def output_dir(env):
-    """复刻 config.py 的目录拼装，用于 skip-if-exists 与汇总定位。
-
-    拼接顺序必须与 Config._setup_paths 完全一致（任一处漏拼都会让 skip 判断
-    失效、汇总读不到结果而显示全空）：
-        joint_pred_Tin{Tin}_Tout{Tout}_lp{λ}_{chain}
-        → _{dataset} → _{exp_tag} → _rw{重建权重} → _vfill → _wv{小波}_hf
-    """
-    dataset = env.get("PWGAIN_DATASET", "").strip().lower()
+    """复刻 config.py 的目录拼装，用于 skip-if-exists 与汇总定位。"""
+    dataset = env.get("PWGAIN_DATASET", "")
     chain = CHAIN
-    input_steps = int(env.get("PWGAIN_INPUT_STEPS", "36"))
+    input_steps = int(env.get("PWGAIN_INPUT_STEPS", "12"))
     lambda_pred = float(env.get("PWGAIN_LAMBDA_PRED", "0.1"))
     multi = [int(x.strip()) for x in env.get("PWGAIN_MULTI_STEP", "1,4,7,14,21,36").split(",") if x.strip()]
     pred_steps = max(multi)
     rw = float(env.get("PWGAIN_JOINT_RECON_WEIGHT", "10.0"))
-    exp = env.get("PWGAIN_EXP_TAG", "").strip()
+    exp = env.get("PWGAIN_EXP_TAG", "")
 
     name = f"joint_pred_Tin{input_steps}_Tout{pred_steps}_lp{lambda_pred}_{chain}"
-    # config.py: dataset_tag 只认 "25d"，其余一律退回默认（目录不带后缀）
-    if dataset == "25d":
-        name += "_25d"
+    if dataset:
+        name += f"_{dataset}"
     if exp:
         name += f"_{exp}"
     if rw != 10.0:
         name += f"_rw{rw:g}"
-    # config.py: PWGAIN_PRED_INPUT=fill 时追加 _vfill（且顺序在 _rw 之后、_wv 之前）
     if env.get("PWGAIN_PRED_INPUT", "").strip().lower() == "fill":
         name += "_vfill"
     wave = float(env.get("PWGAIN_JOINT_WAVE", "0") or 0)
@@ -249,7 +248,7 @@ def run_stage(stage, env, dry_run):
     with open(log_path, "w", encoding="utf-8", newline="") as log:
         proc = subprocess.Popen(
             cmd, cwd=str(ROOT), env=env, stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+            stderr=None, text=True, encoding="utf-8",
             errors="replace", bufsize=1,
         )
         assert proc.stdout is not None
@@ -342,14 +341,8 @@ def run_bo(args, gain):
                 run_stage("joint", env, dry_run=False)
                 val_mae = load_val_mae(env)
             except subprocess.CalledProcessError as e:
-                # 训练中途退出（如 OOM）时，若已保存 best 模型则复用其验证集结果
-                val_mae = load_val_mae(env)
-                if val_mae is not None:
-                    print(f"[bo] 训练中途退出但已保存 best 模型，复用验证集 MAE="
-                          f"{val_mae:.6f}（dir={output_dir(env).name}）")
-                else:
-                    print(f"[bo] 训练失败，返回 inf（dir={output_dir(env).name}）：{e}")
-                    return float("inf")
+                print(f"[bo] 训练失败，返回 inf（dir={output_dir(env).name}）：{e}")
+                return float("inf")
         trial.set_user_attr("dir", output_dir(env).name)
         return float("inf") if val_mae is None else val_mae
 
@@ -401,15 +394,7 @@ def main():
     parser.add_argument("--dry-run", action="store_true", help="只打印命令和环境，不执行")
     parser.add_argument("--gain-pretrain", default="",
                         help="复用指定 G_best.pth；缺省时按 25d→消融 full→3 天自动定位")
-    parser.add_argument("--batch-size", type=int, default=0,
-                        help="覆盖 PWGAIN_BATCH_SIZE；0 表示沿用 BASE_ENV 默认(2)。"
-                             "长输入窗口(Tin>=24)显存不足时设为 1")
     args = parser.parse_args()
-
-    extra_env = {}
-    if args.batch_size > 0:
-        extra_env["PWGAIN_BATCH_SIZE"] = str(args.batch_size)
-        print(f"[sensitivity] 覆盖 PWGAIN_BATCH_SIZE={args.batch_size}")
 
     stages = [s.strip() for s in args.stages.split(",") if s.strip()]
     unknown_stages = [s for s in stages if s not in ("joint", "eval")]
@@ -438,7 +423,7 @@ def main():
         print(f"[grid] 共 {len(combos)} 组组合 = {sizes}")
         for combo in combos:
             combo_map = dict(zip(grid_keys, combo))
-            env = build_grid_env(combo_map, args.dataset, gain, extra_env)
+            env = build_grid_env(combo_map, args.dataset, gain)
             tag = " ".join(f"{GRID_SPACE[k]['label']}={combo_map[k]}" for k in grid_keys)
             for stage in stages:
                 if skipped_if_exists(stage, env, args.force):
@@ -456,7 +441,7 @@ def main():
         for param_key in requested:
             spec = PARAMS[param_key]
             for value in spec["values"]:
-                env = build_env(param_key, value, args.dataset, gain, extra_env)
+                env = build_env(param_key, value, args.dataset, gain)
                 for stage in stages:
                     if skipped_if_exists(stage, env, args.force):
                         print(f"[skip] {param_key}={value} {stage} 结果已存在（--force 可重跑）")
