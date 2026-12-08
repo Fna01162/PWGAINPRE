@@ -1,11 +1,10 @@
 # -*- coding: utf-8 -*-
 """参数敏感性分析（论文表 13）的统一运行入口。
 
-对四个关键超参逐一做"单因素"网格实验（其余取默认值）：
-  lambda_pred         : 预测损失权重 λ_pred（0.05 / 0.1 / 0.2 / 0.5）
-  joint_recon_weight  : 联合训练重建权重（5 / 10 / 20）
-  input_steps         : 输入窗口长度 Tin（24 / 36 / 48）
-  multi_step          : 预测步长设置（3h 视野 / 5.3h 视野）
+对联合训练三项核心损失权重逐一做"单因素"敏感性实验（其余固定：Tin=12，batch_size=2，多步预测 1,4,7,14,21,36）：
+  lambda_pred          : 预测损失权重 λ_pred（0.05 / 0.1 / 0.2 / 0.5）
+  joint_recon_weight   : 联合训练重建权重 λ_recon（5 / 10 / 20）
+  joint_wavelet_weight : 联合小波高频权重 λ_wave（0.01 / 0.05 / 0.1 / 0.5 / 1.0）
 
 脚本只调用现有 main.py（joint + joint_test），不复制训练代码；不同取值通过
 环境变量隔离输出目录（config.py 已支持），并统一复用同一份预训练补全权重
@@ -47,20 +46,6 @@ PARAMS = {
         "values": ["0.01", "0.05", "0.1", "0.5", "1.0"],
         "default": "0.1",
     },
-    "input_steps": {
-        "label": "输入窗口长度 Tin",
-        "env_key": "PWGAIN_INPUT_STEPS",
-        # [FIX OOM] 25d 数据按天切分且 1 帧≈9min：Tin=6/12/18/24 覆盖约 1h/2h/2.7h/3.6h，
-        # 既保留充足有效窗口、贴合 16GB 显存上限，又与 BO/Grid 默认口径 Tin=12 严格一致。
-        "values": ["6", "12", "18", "24"],
-        "default": "12",
-    },
-    "multi_step": {
-        "label": "预测步长设置",
-        "env_key": "PWGAIN_MULTI_STEP",
-        "values": ["1,4,7,14,21", "1,4,7,14,21,36"],
-        "default": "1,4,7,14,21,36",
-    },
 }
 
 # 三参联合网格寻优（--mode grid）：小波高频权重 × 重建权重 × λ_pred 的笛卡尔积。
@@ -95,8 +80,9 @@ BO_SPACE = {
 BASE_ENV = {
     "PYTHONUTF8": "1",
     "PYTHONIOENCODING": "utf-8",
-    # [FIX OOM] 单因素、网格与 BO 统一用 Tin=12、batch=2（兼顾 16GB 显存与 25d 有效窗口数，无口径分裂）
+    # [FIXED Tin=12] 输入窗口长度固定 Tin=12、batch=2（单因素、网格与 BO 统一口径，16GB 显存零 OOM）
     "PWGAIN_INPUT_STEPS": "12",
+    "PWGAIN_MULTI_STEP": "1,4,7,14,21,36",
     "PWGAIN_BATCH_SIZE": "2",
     "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
     "PWGAIN_PRED_INPUT": "fill",
@@ -143,14 +129,6 @@ def resolve_gain_pretrain(dataset):
     return cands[0]
 
 
-def _safe_batch_for_tin(tin):
-    """按输入窗口长度自动匹配安全 batch_size，避免长窗口在 16GB 显卡上 OOM。"""
-    tin = int(tin)
-    if tin >= 24:
-        return "1"
-    return "2"
-
-
 def build_env(param_key, value, dataset, gain_pretrain):
     env = os.environ.copy()
     for key in CLEAN_ENV:
@@ -162,8 +140,6 @@ def build_env(param_key, value, dataset, gain_pretrain):
     env["PWGAIN_GAIN_PRETRAIN"] = str(gain_pretrain)
     for key, spec in PARAMS.items():
         env[spec["env_key"]] = value if key == param_key else spec["default"]
-    # [FIX OOM] Tin>=24 时自动降 batch_size=1，防止 3D UNet + Refiner + ConvLSTM 显存溢出
-    env["PWGAIN_BATCH_SIZE"] = _safe_batch_for_tin(env.get("PWGAIN_INPUT_STEPS", "12"))
     return env
 
 
