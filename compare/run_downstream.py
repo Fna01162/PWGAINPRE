@@ -19,8 +19,9 @@ from common import metrics
 from baselines import api, nn_models
 from untils.data import pad_to, crop_to
 
+# [FIX P1-2] 补齐论文表 6-8 所需的全部基线（加入 knn、brits）
 DEFAULT_METHODS = [
-    "zero", "linear", "gain", "saits", "hess", "biconvlstm",
+    "zero", "linear", "knn", "gain", "brits", "saits", "hess", "biconvlstm",
     "cgan", "dsaunet",
 ]
 DISPLAY = {
@@ -65,8 +66,9 @@ def train_pred(train_windows, comp_train, val_windows, comp_val, epochs,
     用官方 val.npy（split_32/val.npy，30 样本）选 best epoch；
     缓存 key = pred_ckpt_{method}_r{rate}_e{epochs}.pth + .done 标记。
     """
-    ckpt_path = cfg.OUT_DIR / f"pred_ckpt_{method}_r{int(rate*100)}_e{epochs}.pth"
-    done_path = cfg.OUT_DIR / f"pred_ckpt_{method}_r{int(rate*100)}_e{epochs}.done"
+    # [FIX P1-2] 统一改为 MAE 损失与 Ours 对齐，缓存名加 _mae 后缀避免误加载旧 MSE 权重
+    ckpt_path = cfg.OUT_DIR / f"pred_ckpt_{method}_r{int(rate*100)}_e{epochs}_mae.pth"
+    done_path = cfg.OUT_DIR / f"pred_ckpt_{method}_r{int(rate*100)}_e{epochs}_mae.done"
     p = nn_models.build_predictor().to(device)
 
     if use_cache and done_path.exists():
@@ -120,10 +122,10 @@ def train_pred(train_windows, comp_train, val_windows, comp_val, epochs,
             yv = torch.tensor(np.stack(yv_l), device=device)
 
             pred = p(x)
-            # 只对目标步长（1h/2h/4h/6h/8h/10h）算 loss，与 Ours 训练口径一致
+            # [FIX P1-2] 统一用 masked MAE 损失（与 train_joint.py 的 masked_prediction_loss 严格对齐）
             step_idx = [s - 1 for s in cfg.MULTI_STEP_PREDICTIONS
                         if s <= pred.shape[1]]
-            loss = (((pred[:, step_idx] - yt[:, step_idx]) ** 2)
+            loss = ((pred[:, step_idx] - yt[:, step_idx]).abs()
                     * yv[:, step_idx]).sum() / yv[:, step_idx].sum().clamp_min(1.0)
             opt.zero_grad()
             loss.backward()
@@ -142,7 +144,7 @@ def train_pred(train_windows, comp_train, val_windows, comp_val, epochs,
             vp = torch.cat(vps, dim=0) if len(vps) > 1 else vps[0]
             step_idx = [s - 1 for s in cfg.MULTI_STEP_PREDICTIONS
                         if s <= vp.shape[1]]
-            vloss = (((vp[:, step_idx] - val_y[:, step_idx]) ** 2)
+            vloss = ((vp[:, step_idx] - val_y[:, step_idx]).abs()
                      * val_v[:, step_idx]).sum() / val_v[:, step_idx].sum().clamp_min(1.0)
             v = vloss.item()
         mark = ""
@@ -198,12 +200,11 @@ def main():
         train_windows = build_windows(
             "train", pred_rate,
             args.train_limit if args.train_limit is not None else args.limit)
-        val_windows = build_windows(
-            "val", pred_rate,
-            args.train_limit if args.train_limit is not None else args.limit)
+        _val_lim = args.train_limit if args.train_limit is not None else args.limit
+        val_windows = build_windows("val", pred_rate, _val_lim)
         comp_val = api.completed_v(
             method, "val", rate=pred_rate, epochs=args.epochs,
-            limit=args.limit, train_limit=args.train_limit,
+            limit=_val_lim, train_limit=args.train_limit,
             ckpt_rate=pred_rate)
         p = train_pred(train_windows, comp_train, val_windows, comp_val,
                        args.epochs, method, pred_rate,

@@ -91,7 +91,8 @@ def _extract_patch(win, r, c, p, multi_channel=False):
         def chan_first(a):
             return np.transpose(a, (0, 3, 1, 2)).reshape(t, -1)
 
-        x = chan_first(win["x_cue"][:, r:r + p, c:c + p, :])
+        src_arr = win["x_cue"] if cfg.USE_CUE else win["x"]
+        x = chan_first(src_arr[:, r:r + p, c:c + p, :])
         clean = chan_first(win["clean"][:, r:r + p, c:c + p, :])
         mfull = np.repeat(m[:, None], c_channels, axis=1).reshape(t, -1)
         artfull = np.repeat(art[:, None], c_channels, axis=1).reshape(t, -1)
@@ -146,6 +147,7 @@ def train_patch(name, windows, epochs, val_windows=None, lr=None,
     for ep in range(epochs):
         np.random.shuffle(seqs)
         tot = 0.0
+        cnt = 0
         for s in range(0, len(seqs), 32):
             batch = seqs[s:s + 32]
             x = torch.tensor(np.stack([b[0] for b in batch]), device=device)
@@ -169,7 +171,8 @@ def train_patch(name, windows, epochs, val_windows=None, lr=None,
             loss.backward()
             opt.step()
             tot += loss.item()
-        train_loss = tot / max(1, len(seqs) // 32)
+            cnt += 1
+        train_loss = tot / max(1, cnt)
         if stopper is not None:
             model.eval()
             val_mse = _val_mse(model, name, val_windows, device)
@@ -238,8 +241,9 @@ def train_grid(name, windows, epochs, val_windows=None, lr=None,
             for i in idxs:
                 win = windows[i]
                 mobs = win["valid"] * (1.0 - win["art"])
-                # 4 个物理通道（V 为补全目标，CNR/SW/Skew 为条件）；输入用 cue 填充版
-                xt = np.transpose(win["x_cue"], (0, 3, 1, 2))  # [T,C,H,W]
+                # 4 个物理通道（V 为补全目标，CNR/SW/Skew 为条件）；按 cfg.USE_CUE 切换输入
+                src_arr = win["x_cue"] if cfg.USE_CUE else win["x"]
+                xt = np.transpose(src_arr, (0, 3, 1, 2))  # [T,C,H,W]
                 xs.append(_pad_seq(xt))
                 ms.append(_pad_seq(mobs))
                 tvs.append(_pad_seq(win["clean"][..., 0]))
@@ -276,7 +280,8 @@ def train_grid(name, windows, epochs, val_windows=None, lr=None,
 def grid_infer(model, win, device=cfg.DEVICE):
     mobs = win["valid"] * (1.0 - win["art"])
     with torch.no_grad():
-        xt = _pad_seq(np.transpose(win["x_cue"], (0, 3, 1, 2)))
+        src_arr = win["x_cue"] if cfg.USE_CUE else win["x"]
+        xt = _pad_seq(np.transpose(src_arr, (0, 3, 1, 2)))
         x = torch.tensor(xt[None], device=device)
         m = torch.tensor(_pad_seq(mobs)[None], device=device)[:, :, None]
         pred = model(x, m)[0, :, 0].cpu().numpy()
@@ -291,7 +296,8 @@ def _frame_samples(windows):
     X, M, TV, ART = [], [], [], []
     for win in windows:
         mobs = win["valid"] * (1.0 - win["art"])
-        xt = _pad_seq(np.transpose(win["x_cue"], (0, 3, 1, 2)))
+        src_arr = win["x_cue"] if cfg.USE_CUE else win["x"]
+        xt = _pad_seq(np.transpose(src_arr, (0, 3, 1, 2)))
         mt = _pad_seq(mobs)
         tt = _pad_seq(win["clean"][..., 0])
         at = _pad_seq(win["art"])
@@ -416,7 +422,8 @@ def train_frame_grid(name, windows, epochs, val_windows=None, lr=None,
 def frame_grid_infer(model, win, device=cfg.DEVICE):
     mobs = win["valid"] * (1.0 - win["art"])
     with torch.no_grad():
-        xt = _pad_seq(np.transpose(win["x_cue"], (0, 3, 1, 2)))
+        src_arr = win["x_cue"] if cfg.USE_CUE else win["x"]
+        xt = _pad_seq(np.transpose(src_arr, (0, 3, 1, 2)))
         mt = _pad_seq(mobs)
         x = torch.tensor(xt, device=device)
         m = torch.tensor(mt[:, None], device=device)

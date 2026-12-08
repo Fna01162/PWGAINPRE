@@ -346,35 +346,71 @@ def _v2d_params(seed, W):
 
 
 def _v2d_build(starts, strip_ws, fan_ws, far_fracs, near_shift, H, W):
-    """渲染 V2d 楔形掩码。
-
-    用随机浮点模板而非布尔索引赋值：避免某些核数>1 的 numpy/OpenBLAS 构建
-    触发 "A global iterator flag was passed as a per-operand flag" 的
-    ValueError（远端扇较宽时尤其容易踩到），同时保持逐格独立写入语义。
-    """
+    """渲染 V2d 楔形掩码（纯确定性、不污染全局 numpy RNG，逐列标量切片避免 OpenBLAS 迭代器异常）。"""
     ns = float(near_shift)
-    tpl = np.zeros((H, W), dtype=np.float32)
+    m = np.zeros((H, W), dtype=bool)
+    sg_base = int(round(H * ns))
     for s, sw, f, ff in zip(starts, strip_ws, fan_ws, far_fracs):
         sw = int(sw)
         f = int(f)
-        if f <= 0:
+        if f <= 0 and sw <= 0:
             continue
-        fg = int(round(H * ff))
-        sg = int(round(H * ns))
-        if sg >= fg:
-            sg = max(fg - 1, 0)
+        fg = max(0, min(H, int(round(H * ff))))
+        sg = min(sg_base, max(fg - 1, 0))
         if sg < fg and sw > 0:
             c0 = int(s) - sw // 2
-            r = np.random.rand(fg - sg, sw)
-            cc = (np.arange(sw) + c0) % W
             for _k in range(sw):
-                tpl[sg:fg, int(cc[_k])] = r[:, _k] + 1.0
-        c0f = int(s) - f // 2
-        r2 = np.random.rand(H - fg, f)
-        ccf = (np.arange(f) + c0f) % W
-        for _k in range(f):
-            tpl[fg:, int(ccf[_k])] = r2[:, _k] + 1.0
-    return tpl > 0.5
+                m[sg:fg, (c0 + _k) % W] = True
+        if fg < H and f > 0:
+            c0f = int(s) - f // 2
+            for _k in range(f):
+                m[fg:, (c0f + _k) % W] = True
+    return m
+
+
+def _v2d_calibrate_fast(starts, strip_ws, fan_ws, far_fracs, allowed, target=0.30):
+    """[FIX P0-1] 快速二分缩放校准（~1ms/帧）：同时伸缩条宽与扇宽以精确命中任意 drop_prob (10%/30%/50%)。"""
+    H, W = allowed.shape
+    n_allowed = int(allowed.sum())
+    rate = float(np.clip(target, 0.0, 0.95))
+    if n_allowed == 0 or rate <= 0.0:
+        return np.zeros((H, W), dtype=np.float32)
+
+    target_n = max(1, int(round(rate * n_allowed)))
+
+    def _render(scale):
+        if scale <= 0.0:
+            return np.zeros((H, W), dtype=bool)
+        sw = np.clip(np.round(strip_ws * scale).astype(int), 0, W)
+        fw = np.clip(np.round(fan_ws * scale).astype(int), 1, W)
+        if scale >= 0.45:
+            sw = np.maximum(sw, 1)
+            fw = np.clip(np.maximum(fw, sw + 1), 1, W)
+        near_shift = max(0.0, (0.40 - scale) * 0.6) if scale < 0.40 else 0.0
+        return _v2d_build(starts, sw, fw, far_fracs, near_shift, H, W) & allowed
+
+    lo, hi = 0.0, max(0.2, rate / 0.25)
+    while int(_render(hi).sum()) < target_n and hi < 12.0:
+        lo = hi
+        hi *= 2.0
+
+    best_m = _render(hi)
+    best_err = abs(int(best_m.sum()) - target_n)
+    for _ in range(10):
+        mid = 0.5 * (lo + hi)
+        mm = _render(mid)
+        cnt = int(mm.sum())
+        err = abs(cnt - target_n)
+        if err < best_err:
+            best_err = err
+            best_m = mm
+            if err <= max(1, int(0.008 * target_n)):
+                break
+        if cnt < target_n:
+            lo = mid
+        else:
+            hi = mid
+    return best_m.astype(np.float32)
 
 
 def _v2d_calibrate(starts, strip_ws, fan_ws, far_fracs, allowed,
@@ -464,11 +500,10 @@ def generate_v2d_structural_missing_mask(B, H, W, device, drop_prob,
         s = int(seed) + b * 7919 if seed is not None else int(np.random.randint(0, 2 ** 31))
         params = _v2d_params(s, gw)
         try:
-            # [固定参数] 跳过 _v2d_calibrate，直接 _v2d_build，速度快 10 倍以上
-            # 实际覆盖率约 drop_prob ± 5%，不再精确校准
+            # [FIX P0-1] 原实现直接跳过校准导致 drop_prob=0.10/0.30/0.50 输出完全相同的 ~28% 掩码；
+            # 改用高速二分缩放校准（~1ms/帧），精确命中目标缺失率并保持多楔+远扇结构。
             starts, strip_ws, fan_ws, far_fracs = params
-            m = _v2d_build(starts, strip_ws, fan_ws, far_fracs, 0.0, *a.shape) & a
-            m = m.astype(np.float32)
+            m = _v2d_calibrate_fast(starts, strip_ws, fan_ws, far_fracs, a, target=float(drop_prob))
             out_work[b] = m
             rates.append(float(m.sum() / max(a.sum(), 1)))
         except Exception:
@@ -560,21 +595,34 @@ class Normalizer:
 class MultichannelClipDataset(Dataset):
     def __init__(self,npy_path,normalizer=None,time_steps=1,phys_channels=PHYS_CHANNELS,return_meta=False):
         self.npy_path=npy_path
-        self.arr=np.load(npy_path).astype(np.float32)
-        if self.arr.ndim!=4:
-            raise ValueError(f"数据必须为[T,H,W,C]，当前shape={self.arr.shape}")
+        raw_arr=np.load(npy_path).astype(np.float32)
+        if raw_arr.ndim!=4:
+            raise ValueError(f"数据必须为[T,H,W,C]，当前shape={raw_arr.shape}")
+        # [FIX P0-2 & P1] 先在原始高度上判 NaN 隔离带，再统一裁剪 H>ORI_H（如 90->85），与 compare/common/data.py 对齐
+        frame_nan=~np.isfinite(raw_arr).all(axis=(1,2,3))
+        if raw_arr.shape[1]>ORI_H:
+            raw_arr=raw_arr[:,:ORI_H,:,:]
+        self.arr=raw_arr
         self.time_steps=int(time_steps)
         self.phys_channels=int(phys_channels)
         self.return_meta=return_meta
         self.normalizer=normalizer
         self.obs,self.rel=make_obs_rel(self.arr,self.phys_channels)
-        self.length=max(1,self.arr.shape[0]-self.time_steps+1)
+        raw_len=max(1,self.arr.shape[0]-self.time_steps+1)
+        if frame_nan.any() and self.arr.shape[0]>=self.time_steps:
+            k=self.time_steps
+            cum=np.concatenate([[0],np.cumsum(frame_nan.astype(np.int64))])
+            clip_nan=cum[k:]-cum[:-k]
+            self._valid_idx=np.where(clip_nan[:raw_len]==0)[0]
+        else:
+            self._valid_idx=np.arange(raw_len)
+        self.length=len(self._valid_idx)
 
     def __len__(self):
         return self.length
 
     def __getitem__(self,idx):
-        idx=int(idx)
+        idx=int(self._valid_idx[int(idx)])
         end=min(idx+self.time_steps,self.arr.shape[0])
         x=self.arr[idx:end,...,:self.phys_channels]
         obs=self.obs[idx:end]
@@ -674,11 +722,17 @@ class SlidingWindowDataset(Dataset):
     def __init__(self, npy_path, normalizer=None, input_steps=10,
                  pred_steps=1, phys_channels=PHYS_CHANNELS):
         self.npy_path = npy_path
-        self.arr = np.load(npy_path).astype(np.float32)
-        if self.arr.ndim != 4:
+        raw_arr = np.load(npy_path).astype(np.float32)
+        if raw_arr.ndim != 4:
             raise ValueError(
-                f"数据必须为 [T,H,W,C]，当前 shape={self.arr.shape}"
+                f"数据必须为 [T,H,W,C]，当前 shape={raw_arr.shape}"
             )
+        # [FIX P0-2] 先在原始高度上判 NaN 隔离带，再统一裁剪 H>ORI_H（如 90->85），
+        # 否则 pad_to(90->91) 与 crop_to([3:88]) 会错位 3 个距离门，与 compare/common/data.py([:85]) 不一致！
+        self._frame_nan = ~np.isfinite(raw_arr).all(axis=(1, 2, 3))
+        if raw_arr.shape[1] > ORI_H:
+            raw_arr = raw_arr[:, :ORI_H, :, :]
+        self.arr = raw_arr
         self.input_steps = int(input_steps)
         self.pred_steps = int(pred_steps)
         self.phys_channels = int(phys_channels)
@@ -687,20 +741,16 @@ class SlidingWindowDataset(Dataset):
 
         total_window = self.input_steps + self.pred_steps
         self.length = max(1, self.arr.shape[0] - total_window + 1)
-        # [多步/隔离带] 剔除"历史帧含 NaN（切分隔离带）"的窗口，避免把全 0 假帧
-        # 当连续历史学（pred_steps 很大时窗口更长，跨过隔离带的概率显著上升）。
-        # 未来帧含 NaN 不在这里剔除：损失侧有 obs 掩码，未来 NaN 帧自然不计入监督。
         self._valid_idx = self._compute_valid_idx()
         self.length = len(self._valid_idx)
 
     def _compute_valid_idx(self):
         """预计算历史 input_steps 帧内不含 NaN 的窗口起始索引。"""
-        frame_nan = ~np.isfinite(self.arr).all(axis=(1, 2, 3))  # [T] bool，含 NaN=True
+        frame_nan = self._frame_nan  # [T] bool，基于裁剪前原始高度判断
         if not frame_nan.any():
             return np.arange(self.length)
         n = self.input_steps
         cum = np.concatenate([[0], np.cumsum(frame_nan.astype(np.int64))])
-        # 窗口 idx i 的历史 [i, i+n) 内 NaN 帧数（长度 T-n）
         hist_nan = cum[n:] - cum[:-n]
         valid = hist_nan[:self.length] == 0
         return np.where(valid)[0]

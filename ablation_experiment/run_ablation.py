@@ -20,6 +20,21 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 VARIANTS = {
+    "baseline": {
+        "tag": "abl_baseline",
+        "label": "Baseline",
+        "env": {
+            "PWGAIN_CUE": "0",
+            "PWGAIN_REFINER": "0",
+            "PWGAIN_WAVELET": "0",
+            "PWGAIN_KGPM": "0",
+            "PWGAIN_NAFBLOCK": "0",
+            "PWGAIN_AXIAL": "0",
+            "PWGAIN_JOINT_WAVE": "0",
+        },
+        "chain": "C",
+        "pretrain": True,
+    },
     "full": {
         "tag": "abl_full",
         "label": "Full Model",
@@ -64,6 +79,7 @@ BASE_ENV = {
     "PWGAIN_JOINT_WAVE": "0.1",
     "PWGAIN_JOINT_WAVE_HF": "1",
     "PWGAIN_CUE": "1",
+    "PWGAIN_REFINER": "1",
     "PWGAIN_WAVELET": "1",
     "PWGAIN_KGPM": "1",
     "PWGAIN_JOINT_DETACH": "0",
@@ -73,7 +89,8 @@ BASE_ENV = {
 }
 
 CLEAN_ENV = (
-    "PWGAIN_CUE", "PWGAIN_WAVELET", "PWGAIN_KGPM", "PWGAIN_JOINT_DETACH",
+    "PWGAIN_CUE", "PWGAIN_REFINER", "PWGAIN_WAVELET", "PWGAIN_KGPM", "PWGAIN_JOINT_DETACH",
+    "PWGAIN_NAFBLOCK", "PWGAIN_AXIAL",
     "PWGAIN_EXP_TAG", "PWGAIN_GAIN_PRETRAIN", "PWGAIN_DATASET", "PWGAIN_JOINT_CKPT",
     "PWGAIN_JOINT_WAVE", "PWGAIN_JOINT_WAVE_HF", "PWGAIN_PRED_INPUT",
     "ERA5_SMOKE", "ERA5_OUTPUT_DIR", "ERA5_COMPARE_OUTPUT_DIR",
@@ -126,11 +143,12 @@ def skipped_if_exists(stage, dataset, variant, force):
     chain = VARIANTS[variant]["chain"]
     if stage == "pretrain":
         return (pretrain_dir(dataset, VARIANTS[variant]["tag"]) / "G_best.pth").exists()
+    use_wave = VARIANTS[variant]["env"].get("PWGAIN_JOINT_WAVE", BASE_ENV["PWGAIN_JOINT_WAVE"]) != "0"
     if stage == "joint":
-        out = joint_dir(dataset, VARIANTS[variant]["tag"], chain, variant != "woWavelet")
+        out = joint_dir(dataset, VARIANTS[variant]["tag"], chain, use_wave)
         return (out / "joint_best.pth").exists() or (out / "joint_last.pth").exists()
     if stage == "eval":
-        out = joint_dir(dataset, VARIANTS[variant]["tag"], chain, variant != "woWavelet")
+        out = joint_dir(dataset, VARIANTS[variant]["tag"], chain, use_wave)
         return (out / f"test_{chain}.npy").exists()
     return False
 
@@ -226,8 +244,8 @@ def resolve_checkpoint(path):
 def main():
     parser = argparse.ArgumentParser(description="PWGAIN 四项消融实验")
     parser.add_argument("--dataset", choices=["25d", "era5"], default="25d")
-    parser.add_argument("--variants", default="full,woCue,woWavelet,woKGPM,woJoint",
-                        help="逗号分隔；顺序会强制 Full 在最前")
+    parser.add_argument("--variants", default="full,baseline,woCue,woWavelet,woKGPM,woJoint",
+                        help="逗号分隔；顺序会强制 Full 在最前（供 woJoint 复用预训练权重）")
     parser.add_argument("--stages", default="pretrain,joint,eval",
                         help="pretrain,joint,eval；可单独执行")
     parser.add_argument("--oracle", action="store_true", help="D 链路额外计算 oracle 上界")
@@ -243,7 +261,8 @@ def main():
     unknown = [v for v in requested if v not in VARIANTS]
     if unknown:
         parser.error(f"未知变体: {unknown}；可选 {list(VARIANTS)}")
-    order = [v for v in VARIANTS if v in requested]
+    # 保证 full 永远排在最前（woJoint 依赖 full 的预训练权重）
+    order = (["full"] if "full" in requested else []) + [v for v in VARIANTS if v in requested and v != "full"]
     stages = [s.strip() for s in args.stages.split(",") if s.strip()]
     unknown_stages = [s for s in stages if s not in ("pretrain", "joint", "eval")]
     if unknown_stages:

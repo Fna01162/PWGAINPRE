@@ -10,7 +10,7 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 from config import Config
-from untils.data import MultichannelClipDataset,Normalizer,generate_pure_structural_missing_mask,make_obs_rel,pad_to,crop_to,ORI_H,ORI_W,PAD_H,PAD_W,PAD_TOP,PAD_LEFT
+from untils.data import MultichannelClipDataset,Normalizer,generate_pure_structural_missing_mask,make_obs_rel,pad_to,crop_to,ORI_H,ORI_W,PAD_H,PAD_W,PAD_TOP,PAD_LEFT,BAD_RAYS
 from untils.losses import azimuth_curvature_loss,azimuth_tv_loss,discriminator_loss,generate_hint,generator_adv_loss,reconstruction_loss,temporal_consistency_loss,tv_loss
 from model import UNetGenerator,PatchGANDiscriminator,init_weights
 from untils.exp_utils import print_model_stats
@@ -18,7 +18,6 @@ from untils.losses_refine import compute_refiner_losses
 from untils.refiner import ResidualRefiner,apply_refiner
 from untils.wavelet import wavelet_feature_channels
 
-BAD_RAYS=[73,74,75]
 CHANNEL_NAMES=["V","CNR","SW","Skew"]
 TARGET_CHANNEL=0
 
@@ -181,11 +180,10 @@ def train_one_epoch(G,D,R,loader,optim_G,optim_D,cfg,device):
         gt=(cfg.adv_weight*g_adv+cfg.alpha*cfg.recon_weight*g_rec+cfg.tv_weight*g_tv+cfg.temp_weight*g_temp+cfg.ring_weight*g_ring+cfg.aztv_weight*g_aztv+cfg.curv_weight*g_curv)
         rv=wvl=phy=0.
         if R is not None and getattr(cfg,"use_refiner",False):
-            try:
-                _,GR,GW,GP,_,_=compute_refiner_losses(R,vfake,x,obs_all,vgiven,vrel,vval,vtrue,art,t,cfg,device)
-                gt=gt+cfg.lambda_refine*GR+cfg.lambda_wavelet*GW+cfg.lambda_physics*GP
-                rv,wvl,phy=GR.item(),GW.item(),GP.item()
-            except Exception as e:print("Refiner本轮跳过：",e)
+            # [FIX P1-1] 传入已掩码的 xin（人工缺失区辅助通道已清零），避免真值/条件泄露；不再静默吞异常
+            _,GR,GW,GP,_,_=compute_refiner_losses(R,vfake,xin,obs_all,vgiven,vrel,vval,vtrue,art,t,cfg,device)
+            gt=gt+cfg.lambda_refine*GR+cfg.lambda_wavelet*GW+cfg.lambda_physics*GP
+            rv,wvl,phy=GR.item(),GW.item(),GP.item()
         optim_G.zero_grad(set_to_none=True);gt.backward()
         if cfg.grad_clip>0:
             torch.nn.utils.clip_grad_norm_(G.parameters(),cfg.grad_clip)
@@ -224,8 +222,8 @@ def validate_artificial(G,R,loader,cfg,device):
         if not cfg.use_cue:cue=torch.zeros(B,1,H,W,device=device,dtype=x.dtype)
         xb=build_contextual_fusion(xin,em,cue,z,0.);gx,gm=build_generator_inputs(xb,em);pred=G(gx,gm)[:,0,t:t+1]
         if R is not None and getattr(cfg,"use_refiner",False):
-            try:pred=apply_refiner(R,pred,x,vgiven,vrel,vval,cfg,device)
-            except Exception:pass
+            # [FIX P1-1] 验证阶段同样传入已掩码的 xin，并暴露潜在维度异常
+            pred=apply_refiner(R,pred,xin,vgiven,vrel,vval,cfg,device)
         mask=(art*vrel*vval);err=pred-x[:,0,t:t+1];maes+=(err.abs()*mask).sum().item();mse+=((err**2)*mask).sum().item();cnt+=mask.sum().item()
     return maes/max(cnt,1.),np.sqrt(mse/max(cnt,1.)),rs/max(rn,1)
 
@@ -275,8 +273,8 @@ def main():
         print(f"⚠️  Windows 系统检测到，num_workers 从 {cfg.num_workers} 强制设为 0（避免 DLL 加载错误）")
     train_loader=_make_loader(train_ds,cfg.batch_size,True,effective_num_workers,drop_last=True)
     val_loader=_make_loader(val_ds,cfg.batch_size,False,effective_num_workers)
-    G=build_generator(cfg).to(device);D=PatchGANDiscriminator(2,16).to(device);init_weights(G);init_weights(D);R=build_refiner(cfg)
-    if R is not None:R=R.to(device);init_weights(R)
+    G=build_generator(cfg).to(device);D=PatchGANDiscriminator(2,24).to(device);init_weights(G);init_weights(D);R=build_refiner(cfg)
+    if R is not None:R=R.to(device);init_weights(R);R._init_output()
     try:print_model_stats(G,D,R) if R is not None else print_model_stats(G,D)
     except Exception:pass
     gp=list(G.parameters())+(list(R.parameters()) if R is not None else [])

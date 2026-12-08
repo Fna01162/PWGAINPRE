@@ -87,8 +87,9 @@ BO_SPACE = {
 BASE_ENV = {
     "PYTHONUTF8": "1",
     "PYTHONIOENCODING": "utf-8",
-    "PWGAIN_INPUT_STEPS": "12",
-    "PWGAIN_BATCH_SIZE": "2",
+    # [FIX P1-4] 与 config.py 及单因素默认值严格对齐（Tin=36, batch=4），避免 bo/grid 与 single 口径分裂
+    "PWGAIN_INPUT_STEPS": "36",
+    "PWGAIN_BATCH_SIZE": "4",
     "PWGAIN_PRED_INPUT": "fill",
     "PWGAIN_JOINT_WAVE": "0.1",
     "PWGAIN_JOINT_WAVE_HF": "1",

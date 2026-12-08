@@ -81,7 +81,8 @@ def build_block_hole(obs, rng, mask_ratio, scatter_ratio=0.05):
         if idx.size:
             pick = rng.choice(idx, size=min(still, idx.size), replace=False)
             hole.reshape(-1)[pick] = 1.0
-    return hole.astype(np.float32)
+    # [FIX P0-3] 仅在真实有效格点上生成人工洞，防止无效格点混入补全评估分母
+    return (hole * valid.astype(np.float32)).astype(np.float32)
 
 
 def generate_era5_missing_mask(B, H, W, device, drop_prob, cfg=None,
@@ -240,8 +241,9 @@ def _patch_masks():
             if need_art < 1.0:
                 continue
             art_drop = min(float(need_art / max(valid_t.sum(), 1)), 0.95)
+            # [FIX P0-3] 帧种子公式统一为 seed + t * 997，与 test_joint.generate_fixed_test_mask 严格一致
             art[t] = build_block_hole(
-                valid_t, np.random.default_rng(int(seed + t)), art_drop)
+                valid_t, np.random.default_rng(int(seed + t * 997)), art_drop)
         return art
 
     masks.window_mixed_structural = window_blocks
@@ -253,8 +255,16 @@ from untils.circular_pad import set_circular_padding, set_topology
 
 
 class ERA5Config(OriginalConfig):
+    def _setup_paths(self):
+        # [FIX P0-3] 防止 super().__init__() 在主仓库 outputs_single_v/ 下创建空的幽灵目录
+        if not getattr(self, "_era5_ready", False):
+            return
+        super()._setup_paths()
+
     def __init__(self, chain_mode=None):
+        self._era5_ready = False
         super().__init__(chain_mode=chain_mode)
+        self._era5_ready = True
         self.base_dir = str(ADAPTER_DIR)
         self.dataset_tag = "ERA5"
         self.data_dir = str(DATA_DIR)

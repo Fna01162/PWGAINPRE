@@ -18,22 +18,19 @@ from common import cfg
 RATES = [0.10, 0.30, 0.50]
 OUT_DIR = cfg.OUT_DIR
 
-# 补全（表4-X）方法展示顺序：与 baselines.api.ALL 一致，Ours 追加
-X_METHODS = ["zero", "linear", "knn", "brits", "saits", "hess",
-             "biconvlstm", "cgan", "dsaunet", "gain", "Ours (联合训练)"]
+# [FIX P1] 补齐 knn/brits 及分离训练对照 Ours (补全固定)，并按 cfg 动态生成步长标签兼容 ERA5
+X_METHODS = ["zero", "linear", "knn", "gain", "brits", "saits", "hess",
+             "biconvlstm", "cgan", "dsaunet", "Ours (补全固定)", "Ours (联合训练)"]
 
-# 预测（表4-Y）方法展示顺序：与 run_downstream.DEFAULT_METHODS 显示名一致，Ours 追加
-Y_METHODS = ["zero", "linear", "gain", "saits", "hess", "biconvlstm",
+Y_METHODS = ["zero", "linear", "knn", "gain", "brits", "saits", "hess", "biconvlstm",
              "CGAN (U-Net++, TGRS'23)", "DSA-UNet (RS'23)",
-             "Ours (联合训练)"]
+             "Ours (补全固定)", "Ours (联合训练)"]
 
 METRIC_COLS = ["MAE", "RMSE", "MAPE(%)", "R2", "W-HFF", "CC"]
 
-# 旧版 D 链入表用了简写 "Ours"，汇总时统一映射到规范展示名，避免整行丢失。
 METHOD_ALIASES = {"Ours": "Ours (联合训练)"}
 
-# 表4-Y 是多步预测表；必须按预测步长分块，不能只留最后一行的 5h。
-Y_STEPS = ["9min", "36min", "1h", "2h", "3h", "5h"]
+Y_STEPS = [cfg.step_label(step_h=h) for h in cfg.MULTI_STEP_HOURS]
 
 HEADER = ["方法"]
 for c in METRIC_COLS:

@@ -44,7 +44,8 @@ import numpy as np
 from tqdm import tqdm
 
 from config import Config
-from untils.circular_pad import set_circular_padding
+from untils.circular_pad import set_circular_padding, set_topology
+from untils.NAF_Block import set_use_simplegate
 from untils.data import (
     SlidingWindowDataset, build_generator_inputs, crop_to,
     generate_pure_structural_missing_mask, structural_mask_seed,
@@ -188,21 +189,39 @@ def evaluate_on_test(G, P, R, refiner_phys_channels, refiner_n_wavelet_levels, t
     """
     if chain_mode in ["C", "D"]:
         G.eval()
+    if R is not None:
+        R.eval()
     P.eval()
+
+    # [FIX P1-3] 反归一化辅助函数（计算物理单位 m/s 指标与 R²，同时保留归一化口径供早停选型）
+    def _to_phys_t(v_norm_t):
+        if norm is not None and hasattr(norm, "lo") and hasattr(norm, "hi"):
+            lo0 = float(norm.lo[0])
+            hi0 = float(norm.hi[0])
+            return (v_norm_t + 1.0) * 0.5 * (hi0 - lo0) + lo0
+        return v_norm_t
 
     # A4: 预生成固定测试mask
     print(f"🔧 Pre-generating fixed test masks for reproducibility... {'(Oracle Mode)' if is_oracle else ''}")
     fixed_masks = generate_fixed_test_mask(test_loader, cfg, device, split=split)
     mask_idx = 0
 
-    # C4: 多步预测结果存储
-    multi_step_results = {step: {'mae': [], 'rmse': [], 'corr': [], 'whff': [],
-                                 'valid_ratio': [], 'valid_pts': [], 'total_pts': []}
-                          for step in cfg.multi_step_predictions}
+    # C4: 多步预测结果存储（同时累计归一化与物理单位 m/s，以及全局 R² 所需二阶矩）
+    multi_step_results = {step: {
+        'mae': [], 'rmse': [], 'corr': [], 'whff': [],
+        'mae_phys': [], 'rmse_phys': [], 'whff_phys': [],
+        'sum_t_phys': 0.0, 'sum_t2_phys': 0.0,
+        'valid_ratio': [], 'valid_pts': [], 'total_pts': [],
+    } for step in cfg.multi_step_predictions}
 
     total_samples = 0
     comp_ae = 0.0
     comp_se = 0.0
+    comp_ae_phys = 0.0
+    comp_se_phys = 0.0
+    comp_sum_t_phys = 0.0
+    comp_sum_t2_phys = 0.0
+    comp_whff_phys = []
     comp_n = 0
 
     with torch.no_grad():
@@ -271,10 +290,11 @@ def evaluate_on_test(G, P, R, refiner_phys_channels, refiner_n_wavelet_levels, t
                     refined_frames = []
                     for _t in range(Tin):
                         v_t = v_completed[:, :, _t, :, :]  # [B,1,H,W]
-                        x_t = hx[:, :, _t:_t + 1, :, :]    # [B,C,1,H,W] 保持时间维
+                        # [FIX P0-1 & P1-1] 传入已挖洞的 xin 与 given_all（hm*(1-art_mask)）
+                        x_t = xin[:, :, _t:_t + 1, :, :]   # [B,C,1,H,W] 人工洞已清零
                         if x_t.shape[1] > refiner_phys_channels:
                             x_t = x_t[:, :refiner_phys_channels, :, :]
-                        given_t = hm[:, :, _t, :, :]
+                        given_t = given_all[:, :, _t, :, :]
                         rel_t = hr[:, :, _t, :, :]
                         valid_t = valid_mask_h[:, :, _t, :, :]
 
@@ -285,13 +305,25 @@ def evaluate_on_test(G, P, R, refiner_phys_channels, refiner_n_wavelet_levels, t
                         refined_frames.append(v_refined_t.unsqueeze(2))
                     v_completed = torch.cat(refined_frames, dim=2)
 
-            # 补全质量（人工缺失区，归一化单位）：用于联合训练的模型选型
-            # [方案A] 统计所有帧的孔（同一扇区沿时间持续）
+            # 补全质量（人工缺失区，归一化 + 物理单位 m/s）：归一化供早停选型，物理单位供论文制表
             if chain_mode in ["C", "D"] and not is_oracle:
-                cm = (art_mask[:, 0] > 0.5) & (valid_mask_h[:, 0] > 0.5)  # [B,Tin,H,W]
-                diff = v_completed[:, 0] - hx[:, 0]
+                vc_crop = crop_to(v_completed[:, 0])
+                hx_crop = crop_to(hx[:, 0])
+                cm = (crop_to(art_mask[:, 0]) > 0.5) & (crop_to(valid_mask_h[:, 0]) > 0.5)  # [B,Tin,H,W]
+                diff = vc_crop - hx_crop
                 comp_ae += diff.abs()[cm].sum().item()
                 comp_se += (diff ** 2)[cm].sum().item()
+                vp_c = _to_phys_t(vc_crop)
+                tp_c = _to_phys_t(hx_crop)
+                dp_c = vp_c - tp_c
+                comp_ae_phys += dp_c.abs()[cm].sum().item()
+                comp_se_phys += (dp_c ** 2)[cm].sum().item()
+                comp_sum_t_phys += tp_c[cm].double().sum().item()
+                comp_sum_t2_phys += (tp_c[cm].double() ** 2).sum().item()
+                _, _, _, _cw, _cn, _ = compute_prediction_metrics(
+                    vp_c.unsqueeze(2), tp_c.unsqueeze(2), cm.float().unsqueeze(2))
+                if _cn > 0:
+                    comp_whff_phys.append((_cw, int(_cn)))
                 comp_n += int(cm.sum().item())
 
             # 构建预测器输入（只用风速通道 V）
@@ -320,20 +352,28 @@ def evaluate_on_test(G, P, R, refiner_phys_channels, refiner_n_wavelet_levels, t
                 tgt_step = crop_to(tgt_step)
                 valid_mask_f_step = crop_to(valid_mask_f_step)
 
-                # 使用新的多指标计算函数
+                # 使用新的多指标计算函数（归一化域 + 物理单位 m/s）
                 mae, rmse, corr, whff_val, valid_pts, valid_ratio = compute_prediction_metrics(
                     pred_step_pred, tgt_step, valid_mask_f_step
                 )
+                pred_phys_s = _to_phys_t(pred_step_pred)
+                tgt_phys_s = _to_phys_t(tgt_step)
+                mae_p, rmse_p, _, whff_p, _, _ = compute_prediction_metrics(
+                    pred_phys_s, tgt_phys_s, valid_mask_f_step
+                )
+                vm_b = valid_mask_f_step > 0.5
+                t_phys_valid = tgt_phys_s[vm_b].double()
 
-                # [指标池化 FIX] MAE/RMSE 按有效像素池化才是全局指标；corr/whff 按
-                # 有效像素加权（比按 batch 大小加权更接近池化值）；valid_ratio 单独池化。
-                # 原实现直接 `metric * B / total_samples`，在末 batch 不满、各 batch
-                # 有效像素占比不同时会把 corr/whff/valid_ratio 算偏。
                 n_pix = int(valid_pts)
                 multi_step_results[pred_step]['mae'].append(mae * n_pix)
                 multi_step_results[pred_step]['rmse'].append((rmse ** 2) * n_pix)
                 multi_step_results[pred_step]['corr'].append(corr * n_pix)
                 multi_step_results[pred_step]['whff'].append(whff_val * n_pix)
+                multi_step_results[pred_step]['mae_phys'].append(mae_p * n_pix)
+                multi_step_results[pred_step]['rmse_phys'].append((rmse_p ** 2) * n_pix)
+                multi_step_results[pred_step]['whff_phys'].append(whff_p * n_pix)
+                multi_step_results[pred_step]['sum_t_phys'] += t_phys_valid.sum().item()
+                multi_step_results[pred_step]['sum_t2_phys'] += (t_phys_valid ** 2).sum().item()
                 multi_step_results[pred_step]['valid_pts'].append(n_pix)
                 multi_step_results[pred_step]['total_pts'].append(int(pred_step_pred.numel()))
 
@@ -352,26 +392,38 @@ def evaluate_on_test(G, P, R, refiner_phys_channels, refiner_n_wavelet_levels, t
         if len(results['mae']) == 0:
             continue
 
-        avg_mae = sum(results['mae']) / max(sum(results['valid_pts']), 1)
-        avg_rmse = (sum(results['rmse']) / max(sum(results['valid_pts']), 1)) ** 0.5
-        avg_corr = sum(results['corr']) / max(sum(results['valid_pts']), 1)
-        avg_whff = sum(results['whff']) / max(sum(results['valid_pts']), 1)
+        n_vtot = max(sum(results['valid_pts']), 1)
+        avg_mae = sum(results['mae']) / n_vtot
+        avg_rmse = (sum(results['rmse']) / n_vtot) ** 0.5
+        avg_corr = sum(results['corr']) / n_vtot
+        avg_whff = sum(results['whff']) / n_vtot
+        avg_mae_phys = sum(results['mae_phys']) / n_vtot
+        se_phys_sum = sum(results['rmse_phys'])
+        avg_rmse_phys = (se_phys_sum / n_vtot) ** 0.5
+        avg_whff_phys = sum(results['whff_phys']) / n_vtot
+        ss_tot_phys = results['sum_t2_phys'] - (results['sum_t_phys'] ** 2) / n_vtot
+        avg_r2 = 1.0 - se_phys_sum / ss_tot_phys if ss_tot_phys > 1e-12 else float('nan')
         avg_valid_ratio = sum(results['valid_pts']) / max(sum(results['total_pts']), 1)
 
         frame_min = float(getattr(cfg, "frame_minutes", 9.0))
         time_min = pred_step * frame_min
         print(f"\n ⏱️  Prediction Horizon: {pred_step} step(s) ({time_min:g} min)")
-        print(f"    MAE:          {avg_mae:.6f}")
-        print(f"    RMSE:         {avg_rmse:.6f}")
-        print(f"    Correlation:  {avg_corr:.6f}  (↑ 越高越好)")
-        print(f"    W-HFF:        {avg_whff:.6f}  (↓ 越低越好)")
-        print(f"    Valid Pixels: {avg_valid_ratio*100:.2f}%  (D1: 有效评估区域占比)")
+        print(f"    MAE (norm / m/s):   {avg_mae:.6f} / {avg_mae_phys:.4f}")
+        print(f"    RMSE (norm / m/s):  {avg_rmse:.6f} / {avg_rmse_phys:.4f}")
+        print(f"    R²:                 {avg_r2:.4f}  (↑ 越高越好)")
+        print(f"    Correlation:        {avg_corr:.6f}  (↑ 越高越好)")
+        print(f"    W-HFF (norm / m/s): {avg_whff:.6f} / {avg_whff_phys:.4f}  (↓ 越低越好)")
+        print(f"    Valid Pixels:       {avg_valid_ratio*100:.2f}%  (D1: 有效评估区域占比)")
 
         all_results[f'step{pred_step}'] = {
             'mae': avg_mae,
             'rmse': avg_rmse,
+            'mae_phys': avg_mae_phys,
+            'rmse_phys': avg_rmse_phys,
+            'r2': avg_r2,
             'corr': avg_corr,
             'whff': avg_whff,
+            'whff_phys': avg_whff_phys,
             'valid_ratio': avg_valid_ratio
         }
 
@@ -379,22 +431,37 @@ def evaluate_on_test(G, P, R, refiner_phys_channels, refiner_n_wavelet_levels, t
 
     comp_mae = comp_ae / max(comp_n, 1)
     comp_rmse = (comp_se / max(comp_n, 1)) ** 0.5
+    comp_mae_phys = comp_ae_phys / max(comp_n, 1)
+    comp_rmse_phys = (comp_se_phys / max(comp_n, 1)) ** 0.5
+    comp_ss_tot = comp_sum_t2_phys - (comp_sum_t_phys ** 2) / max(comp_n, 1)
+    comp_r2 = 1.0 - comp_se_phys / comp_ss_tot if (comp_n > 0 and comp_ss_tot > 1e-12) else float('nan')
+    comp_whff_p = (sum(w * c for w, c in comp_whff_phys) / max(sum(c for _, c in comp_whff_phys), 1)
+                   if comp_whff_phys else float('nan'))
     if comp_n > 0:
-        print(f" 🧩 Completion MAE (norm, artificial hole): {comp_mae:.6f}")
-        print(f" 🧩 Completion RMSE (norm, artificial hole): {comp_rmse:.6f}")
+        print(f" 🧩 Completion MAE (norm / m/s):   {comp_mae:.6f} / {comp_mae_phys:.4f}")
+        print(f" 🧩 Completion RMSE (norm / m/s):  {comp_rmse:.6f} / {comp_rmse_phys:.4f}")
+        print(f" 🧩 Completion R² / W-HFF (m/s):   {comp_r2:.4f} / {comp_whff_p:.4f}")
 
     # 保存完整结果
     test_results = {
+        'split': split,
         'chain_mode': chain_mode,
         'is_oracle': is_oracle,
         'total_samples': total_samples,
         'completion_mae': comp_mae,
         'completion_rmse': comp_rmse,
+        'completion_mae_phys': comp_mae_phys,
+        'completion_rmse_phys': comp_rmse_phys,
+        'completion_r2': comp_r2,
+        'completion_whff_phys': comp_whff_p,
         **all_results
     }
 
+    # [FIX P0-2] 验证阶段(split='val')绝不能覆写 test_{mode_str}.npy！
+    # 否则 run_ablation.py / run_sensitivity.py 会误判测试已完成而静默跳过测试集评估。
     mode_str = f"{chain_mode}_oracle" if is_oracle else chain_mode
-    test_path = os.path.join(cfg.output_dir, f'test_{mode_str}.npy')
+    prefix = "test" if str(split).strip().lower() == "test" else f"{split}"
+    test_path = os.path.join(cfg.output_dir, f'{prefix}_{mode_str}.npy')
     np.save(test_path, test_results)
     print(f"💾 Results saved to: {test_path}")
 
@@ -563,8 +630,12 @@ def test_joint(chain_mode=None, force_oracle=False, disable_oracle=False):
             return _ck_cfg.get(key, default)
         return getattr(_ck_cfg, key, default)
     _use_circ = _ck_get("use_circular_pad", cfg.use_circular_pad)
+    _use_topo = _ck_get("use_topology", cfg.use_topology)
+    _use_sg = _ck_get("use_simplegate", cfg.use_simplegate)
     set_circular_padding(_use_circ)
-    print(f"[Info] circular padding = {_use_circ}")
+    set_topology(_use_topo)
+    set_use_simplegate(_use_sg)
+    print(f"[Info] circular padding = {_use_circ}, topology = {_use_topo}, simplegate = {_use_sg}")
     # 预测器输入口径同样要跟训练一致（fill/recon），旧 ckpt 缺该字段则按 recon
     print(f"[Info] pred_input_mode = {adopt_ckpt_mode(cfg, ckpt)}")
     # 结构消融开关（NAF/轴向注意力）也要跟训练时一致，否则 load_state_dict 形状不匹配

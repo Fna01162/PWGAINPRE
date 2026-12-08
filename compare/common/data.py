@@ -130,7 +130,9 @@ def iter_windows(split, rate, limit=None):
         else:
             art = window_sector(
                 valid[i:b], rate, window_seed(split, rate, i))
-        x = np.where(art[..., None] > 0.5, 0.0, clean).astype(np.float32)
+        # [FIX P1-2] 缺失区与不可靠区统一置零，避免 rel==0 的杂波值泄露进基线输入
+        em_w = (valid[i:b] > 0.5) & (art < 0.5)
+        x = np.where(em_w[..., None], clean, 0.0).astype(np.float32)
         x_cue = _cue_fill(clean, valid[i:b], art, cfg.TARGET_FRAME)
         yield {
             "x": x,

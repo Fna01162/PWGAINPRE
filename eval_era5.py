@@ -250,7 +250,8 @@ def build_block_hole(obs, rng, mask_ratio, scatter_ratio):
             flat[pick] = 1.0
             hole = flat.reshape(H, W)
 
-    return hole.astype(np.float32)
+    # [FIX P0-3] 仅在有效观测格点上挖洞，防止无效格点混入评估
+    return (hole * valid.astype(np.float32)).astype(np.float32)
 
 
 def accumulate(acc, pred, target, mask, data_range):
@@ -379,9 +380,11 @@ def eval_pass(args, cfg, G, P, R, npy, in_steps, loader, device, normalizer,
             vcomp = G(xb, em)
 
             if R is not None:
+                # [FIX P1-1] 传入已挖洞的 hx * hm_eff，阻断人工缺失区内辅助气象变量泄露
+                xin_t = hx[:, :, target_t:target_t + 1] * hm_eff[:, :, target_t:target_t + 1]
                 v_refined = apply_refiner(
                     R, vcomp[:, :, target_t],
-                    hx[:, :, target_t:target_t + 1],
+                    xin_t,
                     hm_eff[:, :, target_t],
                     hr[:, :, target_t],
                     valid_eff[:, :, target_t],

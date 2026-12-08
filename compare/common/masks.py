@@ -175,9 +175,10 @@ def window_mixed_structural(valid_window, rate, seed, target_frame=None):
         art_drop_prob = float(need_art / allowed.sum())
         art_drop_prob = min(art_drop_prob, 0.95)
 
+        # [FIX P0-3] 帧种子公式统一为 seed + t * 997，与 test_joint.generate_fixed_test_mask 严格一致
         out, _ = generate_v2d_structural_missing_mask(
             1, H, W, torch.device("cpu"), art_drop_prob,
-            seed=int(seed + t), valid_mask=torch.from_numpy(allowed)[None, None])
+            seed=int(seed + t * 997), valid_mask=torch.from_numpy(allowed)[None, None])
         art[t] = out[0, 0].numpy().astype(np.float32)
 
     return art

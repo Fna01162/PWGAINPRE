@@ -40,12 +40,16 @@ def _haar_dwt2(x):
             f"_haar_dwt2 当前只处理单通道 V，输入 C={x.shape[1]}"
         )
 
-    # H/W 奇数时补一行/列
+    # [FIX P1] H/W 奇数时只补 1 行/1 列到偶数（原 _circular_pad_2d(x,0,1) 左右各补1列变成 W+2 仍是奇数会崩）
     H, W = x.shape[-2:]
     if H % 2 != 0:
         x = F.pad(x, (0, 0, 0, 1), mode="replicate")
     if W % 2 != 0:
-        x = _circular_pad_2d(x, 0, 1)
+        from untils.circular_pad import use_circular_padding
+        if use_circular_padding():
+            x = torch.cat([x, x[..., :1]], dim=-1)
+        else:
+            x = F.pad(x, (0, 1, 0, 0), mode="replicate")
 
     # 为了保持方位角周期性，先复制周期边界后再取局部差分
     x00 = x[..., 0::2, 0::2]

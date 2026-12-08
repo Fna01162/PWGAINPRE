@@ -10,6 +10,7 @@ import numpy as np
 from scipy.spatial import cKDTree
 
 from common import cfg
+from untils.circular_pad import use_circular_padding
 
 
 def zero_fill(x):
@@ -27,20 +28,31 @@ def _linear_azimuth(frame, valid):
         if cols.size == 1:
             out[r, :] = frame[r, cols[0]]
             continue
-        # 方位向循环：把已知列复制到 [-W, 0, +W]
-        cols_ext = np.concatenate([cols - w, cols, cols + w])
-        vals_ext = np.tile(frame[r, cols], 3)
+        # [FIX P0-3] 仅雷达极坐标(use_circular_padding=True)做 W 首尾回绕；ERA5 规则经纬网用非周期插值
+        if use_circular_padding():
+            cols_ext = np.concatenate([cols - w, cols, cols + w])
+            vals_ext = np.tile(frame[r, cols], 3)
+        else:
+            cols_ext = cols
+            vals_ext = frame[r, cols]
         for c in np.where(~valid[r])[0]:
-            left = cols_ext[cols_ext <= c].max()
-            right = cols_ext[cols_ext >= c].min()
-            if right == left:
-                out[r, c] = vals_ext[cols_ext == left][0]
+            le = cols_ext[cols_ext <= c]
+            ge = cols_ext[cols_ext >= c]
+            if le.size == 0:
+                out[r, c] = vals_ext[0]
+            elif ge.size == 0:
+                out[r, c] = vals_ext[-1]
             else:
-                ratio = (c - left) / (right - left)
-                out[r, c] = (
-                    vals_ext[cols_ext == left][0] * (1 - ratio)
-                    + vals_ext[cols_ext == right][0] * ratio
-                )
+                left = le.max()
+                right = ge.min()
+                if right == left:
+                    out[r, c] = vals_ext[cols_ext == left][0]
+                else:
+                    ratio = (c - left) / (right - left)
+                    out[r, c] = (
+                        vals_ext[cols_ext == left][0] * (1 - ratio)
+                        + vals_ext[cols_ext == right][0] * ratio
+                    )
     return out
 
 
@@ -76,13 +88,17 @@ def _knn_frame(frame, valid, k):
     obs = np.argwhere(valid)
     if obs.shape[0] == 0:
         return frame
-    # 方位向循环：把已知点复制到 ±W
-    pts = np.concatenate([
-        obs + np.array([0, w]),
-        obs,
-        obs - np.array([0, w]),
-    ], axis=0)
-    vals = np.tile(frame[valid], 3)
+    # [FIX P0-3] 仅雷达极坐标做方位循环拼接；ERA5 规则网格不把东边界(125°E)拼接到西边界(110°E)
+    if use_circular_padding():
+        pts = np.concatenate([
+            obs + np.array([0, w]),
+            obs,
+            obs - np.array([0, w]),
+        ], axis=0)
+        vals = np.tile(frame[valid], 3)
+    else:
+        pts = obs
+        vals = frame[valid]
     tree = cKDTree(pts)
 
     out = frame.copy()

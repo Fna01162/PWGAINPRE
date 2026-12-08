@@ -82,8 +82,9 @@ RATES = [0.10, 0.30, 0.50]
 MASK_TYPE = "mixed"   # sector=固定扇区 / structural=同位置全帧遮 / mixed=每帧独立随机wedges
 # 结构缺失率 = 评估遮挡率（预训练 drop_prob 同值，训练=评估分布）
 DROP_PROB = MAIN_RATE
-# 深度方法输入缺失区是否 cue 填充（train.py build_contextual_fusion 评估口径）
-USE_CUE = True
+# [FIX P1-2] 对比基线默认不附带本文创新的 Contextual Cue（默认 False，严格公平）；
+# 如需做"基线也加 Cue"诊断对照，设环境变量 PWGAIN_BASELINE_CUE=1 即可。
+USE_CUE = os.environ.get("PWGAIN_BASELINE_CUE", "0").strip().lower() not in ("0", "false", "no")
 
 SEED = 42
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"

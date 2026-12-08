@@ -160,15 +160,27 @@ def build_refiner_input(v_gain, x, given_mask, rel_mask, cfg, device, use_wavele
         _broadcast_map(cmap, B),
     ])
 
-    given_t = given_mask[:, target_t:target_t + 1] if given_mask.ndim == 5 else given_mask
-    rel_t = rel_mask[:, target_t:target_t + 1] if rel_mask.ndim == 5 else rel_mask
+    # [FIX P0-4] 5D 掩码为 [B, C, T, H, W]，必须在时间维(dim=2)取 target_t，
+    # 通道维(dim=1)固定取目标风速通道 0；4D 多通道掩码同样固定取通道 0，绝不能用时间下标 target_t 切通道。
+    if given_mask.ndim == 5:
+        gt_idx = min(target_t, given_mask.shape[2] - 1)
+        given_t = given_mask[:, :1, gt_idx]
+    else:
+        given_t = given_mask
+    if rel_mask.ndim == 5:
+        rt_idx = min(target_t, rel_mask.shape[2] - 1)
+        rel_t = rel_mask[:, :1, rt_idx]
+    else:
+        rel_t = rel_mask
 
-    # [FIX] 确保掩码是单通道：如果多通道（每个物理通道一个掩码），只取目标通道（V）的掩码
-    # Refiner 只补全目标通道（target_t，默认 0 = V 速度场），所以掩码应该对齐
     if given_t.ndim == 4 and given_t.shape[1] > 1:
-        given_t = given_t[:, target_t:target_t + 1, :, :]
+        given_t = given_t[:, :1, :, :]
+    elif given_t.ndim == 3:
+        given_t = given_t.unsqueeze(1)
     if rel_t.ndim == 4 and rel_t.shape[1] > 1:
-        rel_t = rel_t[:, target_t:target_t + 1, :, :]
+        rel_t = rel_t[:, :1, :, :]
+    elif rel_t.ndim == 3:
+        rel_t = rel_t.unsqueeze(1)
 
     parts.extend([given_t, rel_t])
 

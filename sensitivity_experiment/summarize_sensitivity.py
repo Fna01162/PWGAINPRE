@@ -66,13 +66,13 @@ def run_grid(args, gain):
         res = load_results(env)
         c_mae = c_rmse = p_mae = p_rmse = avg_mae = None
         if res is not None:
-            c_mae = res.get("completion_mae")
-            c_rmse = res.get("completion_rmse")
+            c_mae = res.get("completion_mae_phys", res.get("completion_mae"))
+            c_rmse = res.get("completion_rmse_phys", res.get("completion_rmse"))
             sk = f"step{pred_step}"
             if sk in res:
-                p_mae = res[sk].get("mae")
-                p_rmse = res[sk].get("rmse")
-            maes = [res[f"step{s}"]["mae"] for s in step_keys(res)
+                p_mae = res[sk].get("mae_phys", res[sk].get("mae"))
+                p_rmse = res[sk].get("rmse_phys", res[sk].get("rmse"))
+            maes = [res[f"step{s}"].get("mae_phys", res[f"step{s}"]["mae"]) for s in step_keys(res)
                     if isinstance(res.get(f"step{s}"), dict)
                     and res[f"step{s}"].get("mae") is not None]
             if maes:
@@ -163,12 +163,13 @@ def main():
             res = load_results(env)
             c_mae = c_rmse = p_mae = p_rmse = None
             if res is not None:
-                c_mae = res.get("completion_mae")
-                c_rmse = res.get("completion_rmse")
+                # [FIX P1-3] 优先取物理单位(m/s)，与论文表 13 统一量纲
+                c_mae = res.get("completion_mae_phys", res.get("completion_mae"))
+                c_rmse = res.get("completion_rmse_phys", res.get("completion_rmse"))
                 step_key = f"step{pred_step}"
                 if step_key in res:
-                    p_mae = res[step_key]["mae"]
-                    p_rmse = res[step_key]["rmse"]
+                    p_mae = res[step_key].get("mae_phys", res[step_key]["mae"])
+                    p_rmse = res[step_key].get("rmse_phys", res[step_key]["rmse"])
             rows.append((value, c_mae, c_rmse, p_mae, p_rmse))
             csv_rows.append([label, value, c_mae, c_rmse, p_mae, p_rmse])
             md_lines.append(

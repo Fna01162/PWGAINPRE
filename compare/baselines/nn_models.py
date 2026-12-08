@@ -25,10 +25,12 @@ class FeatureRegression(nn.Module):
         super().__init__()
         self.w = nn.Parameter(torch.zeros(n, n))
         self.b = nn.Parameter(torch.zeros(n))
+        # [FIX P1] 标准 BRITS 特征回归要求对角线掩码为 0，禁止变量自回归退化为恒等映射
+        self.register_buffer("diag_mask", 1.0 - torch.eye(n))
         nn.init.xavier_uniform_(self.w)
 
     def forward(self, x):
-        return x @ self.w + self.b
+        return x @ (self.w * self.diag_mask) + self.b
 
 
 class TemporalDecay(nn.Module):
@@ -81,13 +83,20 @@ class BRITS(nn.Module):
         self.fwd = RITS(n_v, n_in, hidden)
         self.bwd = RITS(n_v, n_in, hidden)
 
+    @staticmethod
+    def _make_delta(m):
+        d = torch.zeros_like(m)
+        d[:, 0] = 1.0 - m[:, 0]
+        for i in range(1, m.shape[1]):
+            d[:, i] = 1.0 + (1.0 - m[:, i - 1]) * d[:, i - 1]
+        return d
+
     def forward(self, x, m, delta):
         pf = self.fwd(x, m, delta)
-        pb = self.bwd(
-            torch.flip(x, [1]),
-            torch.flip(m, [1]),
-            torch.flip(delta, [1]),
-        )
+        m_bwd = torch.flip(m, [1])
+        # [FIX P1] 反向分支必须基于翻转后的掩码重算反向时间间隔，不能直接翻转前向 delta
+        delta_bwd = self._make_delta(m_bwd)
+        pb = self.bwd(torch.flip(x, [1]), m_bwd, delta_bwd)
         return (pf + torch.flip(pb, [1])) / 2.0
 
 
@@ -159,7 +168,7 @@ class SAITS(nn.Module):
 # ============================ 网格 MemoryUNet ============================
 
 class MaskAwareConv2d(nn.Module):
-    """partial=True 时为偏置卷积（掩码处不计权并按有效比例归一化），否则普通卷积。"""
+    """partial=True 时为标准 PartialConv（先按有效比归一化权重项，全盲区清零，再仅于有效区加偏置）。"""
 
     def __init__(self, cin, cout, k=3, stride=1, partial=True):
         super().__init__()
@@ -167,7 +176,9 @@ class MaskAwareConv2d(nn.Module):
         self.k = k
         self.stride = stride
         self.pad = k // 2
-        self.conv = nn.Conv2d(cin, cout, k, stride, padding=0)
+        self.conv = nn.Conv2d(cin, cout, k, stride, padding=0, bias=not partial)
+        self.bias = nn.Parameter(torch.zeros(cout)) if partial else None
+        self.register_buffer("ones_kernel", torch.ones(1, 1, k, k))
         self.act = nn.ReLU(inplace=True)
 
     def forward(self, x, m=None):
@@ -175,26 +186,15 @@ class MaskAwareConv2d(nn.Module):
             y = self.conv(F.pad(x, (self.pad, self.pad, self.pad, self.pad)))
             return self.act(y), m
 
+        # [FIX P1] 标准 Liu et al. (2018) PartialConv：bias 不参与 scale 放大，且 valid==0 全盲区强制置零
         xp = F.pad(x * m, (self.pad, self.pad, self.pad, self.pad))
         mp = F.pad(m, (self.pad, self.pad, self.pad, self.pad))
-        # 无偏置卷积：偏置不参与掩码归一化，避免有效像素少时偏置被 scale 放大
-        y = F.conv2d(
-            xp, self.conv.weight, None,
-            self.conv.stride, self.conv.padding,
-            self.conv.dilation, self.conv.groups,
-        )
-        valid = F.conv2d(
-            mp,
-            torch.ones(1, 1, self.k, self.k, device=x.device),
-            stride=self.stride,
-        )
-        valid_mask = (valid > 0).float()
-        # 完全无效的卷积窗口输出 0（而非把偏置放大），mask 同步置 0
-        scale = (self.k * self.k) / valid.clamp(min=1.0) * valid_mask
-        y = y * scale
-        if self.conv.bias is not None:
-            y = y + self.conv.bias.view(1, -1, 1, 1) * valid_mask
-        return self.act(y), valid_mask
+        y = self.conv(xp)
+        valid = F.conv2d(mp, self.ones_kernel.to(dtype=mp.dtype), stride=self.stride)
+        mask_out = (valid > 0).to(dtype=y.dtype)
+        scale = (self.k * self.k) / valid.clamp(min=1.0)
+        y = y * scale * mask_out + self.bias.view(1, -1, 1, 1) * mask_out
+        return self.act(y), mask_out
 
 
 class MemoryUNet(nn.Module):

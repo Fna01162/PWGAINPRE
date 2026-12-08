@@ -34,7 +34,8 @@ def _win_tensors(win, device):
     # GAIN 训练用 target 帧单帧，但 UNetGenerator 要求 5D [B,C,T,H,W]，保留 T=1 时间维。
     tf = cfg.TARGET_FRAME
     mobs = win["valid"][tf] * (1.0 - win["art"][tf])          # [H,W] 单帧
-    xb = np.transpose(win["x_cue"][tf], (2, 0, 1))             # [C,H,W]
+    src_arr = win["x_cue"] if cfg.USE_CUE else win["x"]
+    xb = np.transpose(src_arr[tf], (2, 0, 1))                  # [C,H,W]
     m4 = np.repeat(mobs[None], cfg.PHYS_CHANNELS, axis=0)      # [C,H,W]
     xb = pad_to(xb)[:, None]                                   # [C,1,H,W] 加时间维
     m4 = pad_to(m4)[:, None]                                   # [C,1,H,W]
@@ -57,12 +58,30 @@ def _gan_forward(g, xb, mm, tv, gv):
     return tv * gv + fake * (1 - gv), fake
 
 
-def _train_gan(g, d, windows, epochs, device):
-    opt_g = torch.optim.Adam(g.parameters(), lr=cfg.LR, betas=cfg.BETAS)
-    opt_d = torch.optim.Adam(d.parameters(), lr=cfg.LR, betas=cfg.BETAS)
+def _val_gain_mse(g, val_windows, device):
+    tot = 0.0
+    n = 0.0
+    g.eval()
+    with torch.no_grad():
+        for win in val_windows:
+            comp = complete(g, win, device)
+            clean = win["clean"][..., 0]
+            art = win["art"]
+            tot += float(((comp - clean) ** 2 * art).sum())
+            n += float(art.sum())
+    g.train()
+    return tot / max(n, 1.0)
+
+
+def _train_gan(g, d, windows, epochs, device, val_windows=None, patience=cfg.EARLY_STOP_PATIENCE):
+    lr = cfg.METHOD_LR.get("gain", cfg.LR)
+    opt_g = torch.optim.Adam(g.parameters(), lr=lr, betas=cfg.BETAS)
+    opt_d = torch.optim.Adam(d.parameters(), lr=lr, betas=cfg.BETAS)
     n = len(windows)
+    best_val, best_state, bad = float("inf"), None, 0
 
     for ep in range(epochs):
+        g.train(); d.train()
         order = np.random.permutation(n)
         gtot = dtot = 0.0
         cnt = 0
@@ -82,6 +101,7 @@ def _train_gan(g, d, windows, epochs, device):
             dloss = discriminator_loss(dlogit, gv[:, :, 0], vd[:, :, 0])
             opt_d.zero_grad()
             dloss.backward()
+            torch.nn.utils.clip_grad_norm_(d.parameters(), cfg.GRAD_CLIP)
             opt_d.step()
 
             vhat, fake = _gan_forward(g, xb, mm, tv, gv)
@@ -92,19 +112,37 @@ def _train_gan(g, d, windows, epochs, device):
 
             opt_g.zero_grad()
             gloss.backward()
+            torch.nn.utils.clip_grad_norm_(g.parameters(), cfg.GRAD_CLIP)
             opt_g.step()
 
             gtot += gloss.item(); dtot += dloss.item(); cnt += 1
-        print(f"  [gain] epoch {ep+1}/{epochs} "
-              f"G={gtot/max(1,cnt):.4f} D={dtot/max(1,cnt):.4f}")
+        if val_windows:
+            vmse = _val_gain_mse(g, val_windows, device)
+            print(f"  [gain] epoch {ep+1}/{epochs} "
+                  f"G={gtot/max(1,cnt):.4f} D={dtot/max(1,cnt):.4f} val_mse={vmse:.5f}")
+            if vmse < best_val:
+                best_val = vmse
+                best_state = {k: v.detach().cpu().clone() for k, v in g.state_dict().items()}
+                bad = 0
+            else:
+                bad += 1
+                if bad >= patience:
+                    print(f"  [gain] 早停 @ epoch {ep+1}")
+                    break
+        else:
+            print(f"  [gain] epoch {ep+1}/{epochs} "
+                  f"G={gtot/max(1,cnt):.4f} D={dtot/max(1,cnt):.4f}")
+    if best_state is not None:
+        g.load_state_dict(best_state)
+        print(f"  [gain] 恢复 best（val_mse={best_val:.5f}）")
 
 
-def train_gain(windows, epochs, device=cfg.DEVICE):
+def train_gain(windows, epochs, device=cfg.DEVICE, val_windows=None):
     g = build_g().to(device)
     d = PatchGANDiscriminator(2, 16).to(device)
     init_weights(g)
     init_weights(d)
-    _train_gan(g, d, windows, epochs, device)
+    _train_gan(g, d, windows, epochs, device, val_windows=val_windows)
     g.eval()
     return {"G": g, "D": d}
 
@@ -115,7 +153,8 @@ def complete(g, win, device=cfg.DEVICE):
     g.eval()
     Tin = win["x"].shape[0]
     mobs = win["valid"] * (1.0 - win["art"])                 # [Tin,H,W]
-    xb = np.transpose(win["x_cue"], (0, 3, 1, 2))             # [Tin,C,H,W]
+    src_arr = win["x_cue"] if cfg.USE_CUE else win["x"]
+    xb = np.transpose(src_arr, (0, 3, 1, 2))                   # [Tin,C,H,W]
     m4 = np.repeat(mobs[:, None], cfg.PHYS_CHANNELS, axis=1)  # [Tin,C,H,W]
     xb = pad_to(xb)[:, :, None]                               # [Tin,C,1,H,W] 加时间维
     mm = pad_to(m4)[:, :, None]                               # [Tin,C,1,H,W]

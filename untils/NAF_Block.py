@@ -1,7 +1,7 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from untils.circular_pad import CircularWConv3d
+from untils.circular_pad import CircularWConv3d, use_circular_padding
 
 _USE_SIMPLEGATE = True
 
@@ -86,20 +86,11 @@ class PPIAzimuthConv3D(nn.Module):
 
     def forward(self, x):
         p = self.padding
-
-        x = F.pad(
-            x,
-            (
-                p,
-                p,
-                0,
-                0,
-                0,
-                0
-            ),
-            mode="circular"
-        )
-
+        # [FIX P1] 遵循全局循环填充开关（ERA5 规则网格与 w/o Circular 消融下退化为零填充）
+        if use_circular_padding():
+            x = F.pad(x, (p, p, 0, 0, 0, 0), mode="circular")
+        else:
+            x = F.pad(x, (p, p, 0, 0, 0, 0), mode="constant", value=0.0)
         return self.conv(x)
 
 

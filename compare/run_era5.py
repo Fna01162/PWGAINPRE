@@ -165,8 +165,10 @@ def build_windows_era5(phys, obs, rel, norm, in_steps, mask_ratio, scatter_ratio
 
 
 def load_model(method, device):
-    ckpt = torch.load(os.path.join(CFG.OUT_DIR, f"ckpt_{method}_30.pth"),
-                      map_location=device)
+    p = os.path.join(CFG.OUT_DIR, f"ckpt_{method}_30.pth")
+    if CFG.USE_CUE and os.path.exists(os.path.join(CFG.OUT_DIR, f"ckpt_{method}_30_cue.pth")):
+        p = os.path.join(CFG.OUT_DIR, f"ckpt_{method}_30_cue.pth")
+    ckpt = torch.load(p, map_location=device, weights_only=True)
     if method in ("hess", "biconvlstm"):
         m = nn_models.MemoryUNet(base=16, partial=(method == "hess"))
         m.load_state_dict(ckpt)
@@ -197,7 +199,8 @@ def load_model(method, device):
 def infer_grid_temp(model, win, device):
     """hess/biconvlstm: 整幅时序，吃 [1,T,C,H,W]。"""
     mobs = win["valid"] * (1.0 - win["art"])
-    xt = np.transpose(win["x_cue"], (3, 0, 1, 2))[None]   # [1,C,T,H,W] -> 模型要 [B,T,C,H,W]
+    src = win["x_cue"] if CFG.USE_CUE else win["x"]
+    xt = np.transpose(src, (3, 0, 1, 2))[None]            # [1,C,T,H,W] -> 模型要 [B,T,C,H,W]
     xt = np.transpose(xt, (0, 2, 1, 3, 4))                  # [1,T,C,H,W]
     mt = mobs[None, :, None]                                # [1,T,1,H,W]
     with torch.no_grad():
@@ -209,9 +212,10 @@ def infer_grid_temp(model, win, device):
 
 def infer_frame(model, win, device):
     """cgan/dsaunet: 逐帧，只推 target 帧。"""
-    target_t = win["x_cue"].shape[0] - 1
+    src = win["x_cue"] if CFG.USE_CUE else win["x"]
+    target_t = src.shape[0] - 1
     mobs = win["valid"] * (1.0 - win["art"])
-    xt = np.transpose(win["x_cue"][target_t], (2, 0, 1))[None]  # [1,C,H,W]
+    xt = np.transpose(src[target_t], (2, 0, 1))[None]     # [1,C,H,W]
     mt = mobs[target_t][None, None]                               # [1,1,H,W]
     with torch.no_grad():
         x = torch.tensor(xt, device=device, dtype=torch.float32)
@@ -256,13 +260,12 @@ def infer_baseline(win, method):
 
 
 def load_predictor(method, pred_epochs, device):
-    """加载雷达 run_downstream 缓存的 ConvLSTM predictor（零样本迁移）。
-
-    缓存文件不存在时返回 None（该方法只出补全结果）。
-    """
-    ckpt_path = CFG.OUT_DIR / f"pred_ckpt_{method}_r30_e{pred_epochs}.pth"
+    """加载雷达 run_downstream 缓存的 ConvLSTM predictor（零样本迁移，优先新 _mae.pth）。"""
+    ckpt_mae = CFG.OUT_DIR / f"pred_ckpt_{method}_r30_e{pred_epochs}_mae.pth"
+    ckpt_old = CFG.OUT_DIR / f"pred_ckpt_{method}_r30_e{pred_epochs}.pth"
+    ckpt_path = ckpt_mae if ckpt_mae.exists() else ckpt_old
     if not ckpt_path.exists():
-        print(f"  [warn] 无 predictor 缓存: {ckpt_path.name}，跳过预测")
+        print(f"  [warn] 无 predictor 缓存: {ckpt_mae.name}，跳过预测")
         return None
     p = nn_models.build_predictor().to(device)
     p.load_state_dict(torch.load(ckpt_path, map_location=device,
@@ -271,11 +274,12 @@ def load_predictor(method, pred_epochs, device):
 
 
 def predict_future(p, comp_seq, device):
-    """补全序列（[T,H,W,C]，不 pad）→ ConvLSTM 未来 1 步，返回归一化预测 [H,W]。"""
-    xt = np.transpose(comp_seq, (0, 3, 1, 2))[None]   # [1,T,C,H,W]
+    """[FIX P0-3] 补全序列（[T,H,W,C]，只取 V 通道0）→ ConvLSTM(1ch) 未来 1 步，返回归一化预测 [H,W]。"""
+    v_only = comp_seq[..., 0:1]                       # [T,H,W,1] 对齐 build_predictor(input_channels=1)
+    xt = np.transpose(v_only, (0, 3, 1, 2))[None]     # [1,T,1,H,W]
     with torch.no_grad():
         x = torch.tensor(xt, device=device, dtype=torch.float32)
-        out = p(x)[0, 0, 0].cpu().numpy()              # [H,W]
+        out = p(x)[0, 0, 0].cpu().numpy()             # [H,W]
     return out
 
 

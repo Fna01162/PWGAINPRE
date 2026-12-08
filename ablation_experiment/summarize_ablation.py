@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
-from run_ablation import VARIANTS, joint_dir
+from run_ablation import BASE_ENV, VARIANTS, joint_dir
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "ablation_experiment" / "outputs"
@@ -14,7 +14,8 @@ OUT = ROOT / "ablation_experiment" / "outputs"
 
 def load_results(dataset, variant):
     chain = VARIANTS[variant]["chain"]
-    path = joint_dir(dataset, VARIANTS[variant]["tag"], chain, variant != "woWavelet") / f"test_{chain}.npy"
+    use_wave = VARIANTS[variant]["env"].get("PWGAIN_JOINT_WAVE", BASE_ENV["PWGAIN_JOINT_WAVE"]) != "0"
+    path = joint_dir(dataset, VARIANTS[variant]["tag"], chain, use_wave) / f"test_{chain}.npy"
     if not path.exists():
         return None
     obj = np.load(path, allow_pickle=True)
@@ -55,7 +56,8 @@ def main():
     completion = {}
     for variant in VARIANTS:
         r = results[variant]
-        completion[variant] = None if r is None else r.get("completion_mae")
+        # [FIX P1-3] 优先取物理单位(m/s)补全 MAE，兼容旧版仅含归一化指标的 .npy
+        completion[variant] = None if r is None else r.get("completion_mae_phys", r.get("completion_mae"))
 
     OUT.mkdir(parents=True, exist_ok=True)
     comp_csv = OUT / f"ablation_{args.dataset}_completion.csv"
@@ -77,7 +79,8 @@ def main():
 
     with open(pred_csv, "w", newline="", encoding="utf-8-sig") as f:
         writer = csv.writer(f)
-        writer.writerow(["variant", "label", "step", "mae", "rmse", "corr", "whff", "delta_mae_vs_full"])
+        # [FIX P1-3] 输出物理单位(m/s) MAE/RMSE/R²/W-HFF，直接对齐论文表 10 与雷达图
+        writer.writerow(["variant", "label", "step", "mae_phys", "rmse_phys", "r2", "whff_phys", "corr", "delta_mae_vs_full"])
         for variant in VARIANTS:
             r = results[variant]
             if r is None:
@@ -88,11 +91,17 @@ def main():
                     continue
                 cur = r[key]
                 base = full.get(key, {})
-                delta = float(cur["mae"]) - float(base["mae"]) if base else None
+                c_mae = float(cur.get("mae_phys", cur["mae"]))
+                c_rmse = float(cur.get("rmse_phys", cur["rmse"]))
+                c_r2 = cur.get("r2")
+                c_whff = float(cur.get("whff_phys", cur["whff"]))
+                b_mae = float(base.get("mae_phys", base["mae"])) if base else None
+                delta = (c_mae - b_mae) if b_mae is not None else None
                 writer.writerow([
                     variant, VARIANTS[variant]["label"], step,
-                    f"{float(cur['mae']):.6f}", f"{float(cur['rmse']):.6f}",
-                    f"{float(cur['corr']):.6f}", f"{float(cur['whff']):.6f}",
+                    f"{c_mae:.6f}", f"{c_rmse:.6f}",
+                    "" if c_r2 is None else f"{float(c_r2):.6f}",
+                    f"{c_whff:.6f}", f"{float(cur['corr']):.6f}",
                     "" if delta is None else f"{delta:+.6f}",
                 ])
 

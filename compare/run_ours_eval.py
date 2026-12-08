@@ -36,8 +36,10 @@ from common.masks import (
     window_sector, window_seed, window_structural, window_train_structural,
     window_mixed_structural,
 )
+import types
 from untils.data import (
     SlidingWindowDataset, build_generator_inputs, crop_to, Normalizer,
+    BAD_RAYS, PAD_LEFT,
 )
 from untils.refiner import apply_refiner
 from untils.pred_input import (select_pred_v_series, resolve_mode,
@@ -58,9 +60,11 @@ def parse_args():
                    help="链路模式：C=补全固定 / D=联合训练（默认 D）")
     p.add_argument("--label", default=None,
                    help="追加到表里的方法名（默认按链路自动命名）")
-    p.add_argument("--mask", choices=["train", "compare", "mixed"], default="train",
-                   help="遮挡生成器：train=全帧同位置遮(默认，与基线同口径) / "
-                        "compare=单帧遮(仅诊断用) / mixed=每帧独立随机wedges(随机扰动)")
+    # [FIX P1-2] 默认跟随 ccfg.MASK_TYPE（当前主口径 mixed），保证与基线严格同掩码对比
+    _default_mask = ccfg.MASK_TYPE if ccfg.MASK_TYPE in ("train", "compare", "mixed") else "mixed"
+    p.add_argument("--mask", choices=["train", "compare", "mixed"], default=_default_mask,
+                   help=f"遮挡生成器（默认跟随 compare/common/cfg.py: {_default_mask}）："
+                        "mixed=每帧独立随机wedges / train=全帧同位置遮 / compare=单帧遮")
     p.add_argument("--ckpt", default=None,
                    help="权重路径；默认按当前口径自动定位 <output_dir>[_vfill]/joint_best.pth")
     p.add_argument("--norm-from", default=None,
@@ -131,9 +135,21 @@ def main():
     _use_naf = _ck_get("use_nafblock", True)
     _use_axial = _ck_get("use_axial_w", True)
     _use_cue = _ck_get("use_cue", True)
-    # 循环填充也要跟训练一致（消融 False 的权重不能按 True 推理）
-    from untils.circular_pad import set_circular_padding
+    _use_kgpm = _ck_get("use_kgpm", cfg.use_kgpm)
+    _use_wavelet = _ck_get("use_wavelet", cfg.use_wavelet)
+    _use_topo = _ck_get("use_topology", cfg.use_topology)
+    _use_sg = _ck_get("use_simplegate", cfg.use_simplegate)
+    cfg.use_cue = bool(_use_cue)
+    cfg.use_kgpm = bool(_use_kgpm)
+    cfg.use_wavelet = bool(_use_wavelet)
+    # [FIX P1-4] 恢复全部结构/消融开关，确保推理与训练拓扑严格一致
+    from untils.circular_pad import set_circular_padding, set_topology
+    from untils.NAF_Block import set_use_simplegate
+    from untils.refiner import set_refiner_use_kgpm
     set_circular_padding(_ck_get("use_circular_pad", cfg.use_circular_pad))
+    set_topology(_use_topo)
+    set_use_simplegate(_use_sg)
+    set_refiner_use_kgpm(cfg.use_kgpm)
 
     # G：8 通道（4 物理 + 4 掩码），输出 1 通道 V；结构开关从 ckpt 内嵌 cfg 恢复
     G = UNetGenerator(cfg.phys_channels * 2, 1, cfg.base_filter,
@@ -175,6 +191,16 @@ def main():
         for hx, hm, hr, fx, fm, fr in loader:
             hx, hm, hr = hx.to(device), hm.to(device), hr.to(device)
             fx, fm, fr = fx.to(device), fm.to(device), fr.to(device)
+            # [FIX P1-2] 坏射线清零口径与 train_joint.py / test_joint.py 对齐
+            for ray in BAD_RAYS:
+                j = int(ray) + PAD_LEFT
+                if 0 <= j < hx.shape[-1]:
+                    hx[:, 0, :, :, j] = 0.0
+                    hm[:, :, :, :, j] = 0.0
+                    hr[:, :, :, :, j] = 0.0
+                    fx[:, 0, :, :, j] = 0.0
+                    fm[:, :, :, :, j] = 0.0
+                    fr[:, :, :, :, j] = 0.0
             B = hx.shape[0]; Tin = hx.shape[2]
             target_t = min(int(ccfg.TARGET_FRAME), Tin - 1)
 
@@ -212,16 +238,26 @@ def main():
             # ---- G 整帧前向（与预训练 time_steps=10 一致）----
             vcomp = G(xb, em)  # [B, 1, Tin, H, W]
 
-            # ---- [方案A] Refiner 逐帧 refine（每帧都有人工缺失）----
+            # ---- [FIX P0-1 & P1-1] Refiner 逐帧 refine：传入已挖洞 xin 与 given_all ----
             if R is not None:
+                needs_ov = (rphys != cfg.phys_channels or
+                            rlev != int(getattr(cfg, "n_wavelet_levels", 1)))
+                if needs_ov:
+                    rcfg = types.SimpleNamespace(**cfg.__dict__)
+                    rcfg.phys_channels = rphys
+                    rcfg.n_wavelet_levels = rlev
+                else:
+                    rcfg = cfg
                 for _t in range(Tin):
                     v_t = vcomp[:, :, _t]                # [B,1,H,W] 4D
-                    x_t = hx[:, :, _t:_t + 1]            # [B,4,1,H,W] 5D
-                    g_t = hm[:, :, _t]                   # [B,4,H,W]
+                    x_t = xin[:, :, _t:_t + 1]           # [B,4,1,H,W] 人工洞已清零
+                    if x_t.shape[1] > rphys:
+                        x_t = x_t[:, :rphys]
+                    g_t = given_all[:, :, _t]            # [B,4,H,W] 扣除人工洞后的已知掩码
                     r_t = hr[:, :, _t]                   # [B,4,H,W]
                     v_t2 = valid_h[:, :, _t]             # [B,4,H,W]
                     v_refined = apply_refiner(
-                        R, v_t, x_t, g_t, r_t, v_t2, cfg, device)
+                        R, v_t, x_t, g_t, r_t, v_t2, rcfg, device)
                     vcomp[:, :, _t:_t + 1] = v_refined.unsqueeze(2)
 
             # ===== 表4-X：补全（物理单位）=====

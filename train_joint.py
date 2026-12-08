@@ -530,10 +530,8 @@ def train_joint(chain_mode=None):
                                            base_filter=getattr(cfg, 'refiner_base_filter', 16)).to(device)
                         print(f"✅ New Refiner created: in_channels={expected_in_ch} (randomly initialized)")
                         print(f"   Wavelet levels: {refiner_n_wavelet_levels}, Phys channels: {cfg.phys_channels}")
-
-                    # 保持配置值不变
-                    refiner_phys_channels = cfg.phys_channels
-                    refiner_n_wavelet_levels = refiner_n_wavelet_levels
+                        # [FIX P1-4] 仅在新建随机 Refiner 时使用 cfg 默认值，避免覆盖 Chain C 反推的 _phys_i
+                        refiner_phys_channels = cfg.phys_channels
             else:
                 print("⚠️  Cannot infer in_channels from checkpoint, using config")
                 R = None
@@ -660,6 +658,9 @@ def train_joint(chain_mode=None):
     for epoch in range(start_epoch, cfg.epochs):
         if use_gan:
             G.train() if not freeze_G else G.eval()  # A3: C链路保持eval
+        if R is not None:
+            # [FIX P2] 显式切换 R 的训练/评估模式（验证后 evaluate_on_test 会将其置为 eval）
+            R.train() if train_G else R.eval()
         if optim_D is not None:
             D.train()
         P.train()
@@ -783,9 +784,9 @@ def train_joint(chain_mode=None):
                         # （无 BatchNorm），帧之间互不耦合，结果与逐帧完全一致。
                         Bn = B * Tin
                         v_batch = v_completed.permute(0, 2, 1, 3, 4).reshape(Bn, 1, H, W)
-                        x_batch = hx[:, :refiner_phys_channels].permute(
+                        x_batch = xin[:, :refiner_phys_channels].permute(
                             0, 2, 1, 3, 4).reshape(Bn, refiner_phys_channels, 1, H, W)
-                        given_batch = hm.permute(0, 2, 1, 3, 4).reshape(Bn, C, H, W)
+                        given_batch = given_all.permute(0, 2, 1, 3, 4).reshape(Bn, C, H, W)
                         rel_batch = hr.permute(0, 2, 1, 3, 4).reshape(Bn, C, H, W)
                         valid_batch = valid_mask_h.permute(0, 2, 1, 3, 4).reshape(Bn, C, H, W)
                         with torch.set_grad_enabled(train_G):

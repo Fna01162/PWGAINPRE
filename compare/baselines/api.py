@@ -19,14 +19,22 @@ GAN = ["gain"]
 ALL = CLASSIC + PATCH + GRID + GAN
 
 
+def _cue_tag(method):
+    return "_cue" if (cfg.USE_CUE and method not in CLASSIC) else ""
+
+
 def _ckpt_path(method, rate):
-    return cfg.OUT_DIR / f"ckpt_{method}_{int(rate*100)}.pth"
+    return cfg.OUT_DIR / f"ckpt_{method}_{int(rate*100)}{_cue_tag(method)}.pth"
 
 
-def _cache_path(method, split, rate, limit):
+def _cache_path(method, split, rate, limit, ckpt_rate=None):
+    # [FIX P1] 缓存文件名纳入 ckpt_rate 与 USE_CUE 标记，防止不同权重/口径静默命中旧缓存
     suffix = f"_{int(limit)}" if limit else ""
+    ck_tag = (f"_ck{int(ckpt_rate*100)}"
+              if (ckpt_rate is not None and int(round(ckpt_rate * 100)) != int(round(rate * 100))
+                  and method not in CLASSIC) else "")
     return cfg.OUT_DIR / (
-        f"completed_{method}_{split}_{int(rate*100)}{suffix}.npy")
+        f"completed_{method}_{split}_{int(rate*100)}{ck_tag}{_cue_tag(method)}{suffix}.npy")
 
 
 def _train_single(method, train_windows, val_windows, epochs, lr):
@@ -46,7 +54,8 @@ def _train_single(method, train_windows, val_windows, epochs, lr):
 def _train_model(method, train_windows, val_windows, epochs, rate):
     # GAIN 的 GAN 训练结构不同，暂不接早停 / lr 网格（保持原训练逻辑）
     if method == "gain":
-        bundle = gain.train_gain(train_windows, epochs)
+        # [FIX P1] 传入 val_windows 启用验证早停与最佳权重恢复，与其余深度基线完全同口径
+        bundle = gain.train_gain(train_windows, epochs, val_windows=val_windows)
         torch.save({"G": bundle["G"].state_dict()}, _ckpt_path(method, rate))
         return {"G": bundle["G"]}
 
@@ -72,7 +81,7 @@ def _train_model(method, train_windows, val_windows, epochs, rate):
 
 
 def _load_model(method, rate, device=cfg.DEVICE):
-    ckpt = torch.load(_ckpt_path(method, rate), map_location=device)
+    ckpt = torch.load(_ckpt_path(method, rate), map_location=device, weights_only=True)
     # 多通道输入：4个物理通道 × PATCH×PATCH
     n_v = cfg.PATCH ** 2
     n_in = cfg.PHYS_CHANNELS * n_v
@@ -139,7 +148,7 @@ def completed_v(method, split, rate=cfg.MAIN_RATE,
     """
     if ckpt_rate is None:
         ckpt_rate = rate
-    cache = _cache_path(method, split, rate, limit)
+    cache = _cache_path(method, split, rate, limit, ckpt_rate=ckpt_rate)
     if cache.exists() and not force:
         return np.load(cache)
 
