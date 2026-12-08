@@ -41,6 +41,12 @@ PARAMS = {
         "values": ["5", "10", "20"],
         "default": "10",
     },
+    "joint_wavelet_weight": {
+        "label": "联合小波高频权重 λ_wave",
+        "env_key": "PWGAIN_JOINT_WAVE",
+        "values": ["0.01", "0.05", "0.1", "0.5", "1.0"],
+        "default": "0.1",
+    },
     "input_steps": {
         "label": "输入窗口长度 Tin",
         "env_key": "PWGAIN_INPUT_STEPS",

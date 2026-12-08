@@ -1015,21 +1015,6 @@ def train_joint(chain_mode=None):
         avg_wave_loss = epoch_wave_loss / max(len(train_loader), 1)
         current_lr = optim_P.param_groups[0]['lr']  # 使用P的lr（P总是训练的）
 
-        # 写入训练日志
-        writer.writerow({
-            'epoch': epoch + 1,
-            'pred_mae': f'{avg_pred_loss:.6f}',
-            'val_mae': f'{val_mae:.6f}',
-            'val_completion': f'{val_completion:.6f}',
-            'recon_loss': f'{avg_recon_loss:.6f}',
-            'adv_loss': f'{avg_adv_loss:.6f}',
-            'tv_loss': f'{avg_tv_loss:.6f}',
-            'wave_loss': f'{avg_wave_loss:.6f}',
-            'total_loss': f'{cfg.lambda_pred * avg_pred_loss + getattr(cfg, "joint_recon_weight", cfg.recon_weight) * avg_recon_loss + getattr(cfg, "adv_weight", 0.1) * avg_adv_loss + getattr(cfg, "tv_weight", 0.1) * avg_tv_loss + cfg.joint_wavelet_weight * avg_wave_loss:.6f}',
-            'learning_rate': f'{current_lr:.8f}'
-        })
-        csv_file.flush()
-
         # 选最佳 / 衰减 / 早停都在"验证后"统一进行，计数单位是"验证次数"，
         # 这样衰减（lr_patience）一定早于早停（early_stopping_patience），
         # 给降低后的学习率留出改善窗口，而不是还没衰减就被早停。
@@ -1071,6 +1056,22 @@ def train_joint(chain_mode=None):
                 patience_counter += 1
             if patience_counter >= cfg.early_stopping_patience:
                 stop_now = True
+
+        # [FIX Part3] 写入训练日志放在验证之后，确保当轮及末轮/早停轮的 val_mae 立即写入 CSV，
+        # 避免 Optuna BO 的 load_val_mae() 漏读最后一轮验证结果。
+        writer.writerow({
+            'epoch': epoch + 1,
+            'pred_mae': f'{avg_pred_loss:.6f}',
+            'val_mae': f'{val_mae:.6f}',
+            'val_completion': f'{val_completion:.6f}',
+            'recon_loss': f'{avg_recon_loss:.6f}',
+            'adv_loss': f'{avg_adv_loss:.6f}',
+            'tv_loss': f'{avg_tv_loss:.6f}',
+            'wave_loss': f'{avg_wave_loss:.6f}',
+            'total_loss': f'{cfg.lambda_pred * avg_pred_loss + getattr(cfg, "joint_recon_weight", cfg.recon_weight) * avg_recon_loss + getattr(cfg, "adv_weight", 0.1) * avg_adv_loss + getattr(cfg, "tv_weight", 0.1) * avg_tv_loss + cfg.joint_wavelet_weight * avg_wave_loss:.6f}',
+            'learning_rate': f'{current_lr:.8f}'
+        })
+        csv_file.flush()
 
         is_last = (epoch == cfg.epochs - 1)
         # [P0-4 FIX] 保存粒度三档：best / last / 每 save_every_n_epochs 的周期 checkpoint，

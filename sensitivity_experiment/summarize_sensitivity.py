@@ -55,16 +55,16 @@ def run_grid(args, gain):
     md = ["# 三参组合寻优（小波高频 × 重建权重 × λ_pred）\n"]
     header = (
         "| λ_pred | 重建权重 | 小波高频 | 补全 MAE | 补全 RMSE | "
-        f"预测 MAE(step{pred_step}) | 预测 RMSE | 平均步长 MAE |"
+        f"预测 MAE(step{pred_step}) | 预测 RMSE | 预测 R² | 预测 W-HFF | 平均步长 MAE |"
     )
-    sep = "|--------|---------|---------|---------|----------|----------|---------|---------|"
+    sep = "|--------|---------|---------|---------|----------|----------|---------|---------|-----------|---------|"
     md += [header, sep]
 
     rows = []
     for combo_map in combos:
         env = build_grid_env(combo_map, args.dataset, gain)
         res = load_results(env)
-        c_mae = c_rmse = p_mae = p_rmse = avg_mae = None
+        c_mae = c_rmse = p_mae = p_rmse = p_r2 = p_whff = avg_mae = None
         if res is not None:
             c_mae = res.get("completion_mae_phys", res.get("completion_mae"))
             c_rmse = res.get("completion_rmse_phys", res.get("completion_rmse"))
@@ -72,6 +72,8 @@ def run_grid(args, gain):
             if sk in res:
                 p_mae = res[sk].get("mae_phys", res[sk].get("mae"))
                 p_rmse = res[sk].get("rmse_phys", res[sk].get("rmse"))
+                p_r2 = res[sk].get("r2")
+                p_whff = res[sk].get("whff_phys", res[sk].get("whff"))
             maes = [res[f"step{s}"].get("mae_phys", res[f"step{s}"]["mae"]) for s in step_keys(res)
                     if isinstance(res.get(f"step{s}"), dict)
                     and res[f"step{s}"].get("mae") is not None]
@@ -80,7 +82,8 @@ def run_grid(args, gain):
         rows.append({
             "lp": combo_map["lambda_pred"], "rw": combo_map["joint_recon_weight"],
             "wv": combo_map["joint_wavelet_weight"], "c_mae": c_mae,
-            "c_rmse": c_rmse, "p_mae": p_mae, "p_rmse": p_rmse, "avg_mae": avg_mae,
+            "c_rmse": c_rmse, "p_mae": p_mae, "p_rmse": p_rmse,
+            "p_r2": p_r2, "p_whff": p_whff, "avg_mae": avg_mae,
         })
 
     # 按指定步长预测 MAE 升序（缺失结果排末尾）
@@ -92,7 +95,8 @@ def run_grid(args, gain):
     for r in rows_sorted:
         md.append(
             f"| {r['lp']} | {r['rw']} | {r['wv']} | {fmt(r['c_mae'])} | "
-            f"{fmt(r['c_rmse'])} | {fmt(r['p_mae'])} | {fmt(r['p_rmse'])} | {fmt(r['avg_mae'])} |"
+            f"{fmt(r['c_rmse'])} | {fmt(r['p_mae'])} | {fmt(r['p_rmse'])} | "
+            f"{fmt(r['p_r2'])} | {fmt(r['p_whff'])} | {fmt(r['avg_mae'])} |"
         )
 
     text = "\n".join(md)
@@ -116,14 +120,15 @@ def run_grid(args, gain):
 
     out_path = ROOT / args.out
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(out_path, "w", encoding="utf-8", newline="") as f:
+    with open(out_path, "w", encoding="utf-8-sig", newline="") as f:
         w = csv.writer(f)
         w.writerow(["lambda_pred", "joint_recon_weight", "joint_wavelet_weight",
                     "补全MAE", "补全RMSE", f"预测MAE(step{pred_step})",
-                    f"预测RMSE(step{pred_step})", "平均步长MAE"])
+                    f"预测RMSE(step{pred_step})", f"预测R2(step{pred_step})",
+                    f"预测W-HFF(step{pred_step})", "平均步长MAE"])
         for r in rows_sorted:
             w.writerow([r["lp"], r["rw"], r["wv"], r["c_mae"], r["c_rmse"],
-                        r["p_mae"], r["p_rmse"], r["avg_mae"]])
+                        r["p_mae"], r["p_rmse"], r["p_r2"], r["p_whff"], r["avg_mae"]])
     print(f"\n已写入 CSV：{out_path}")
 
 
@@ -154,26 +159,29 @@ def main():
     for param_key, spec in PARAMS.items():
         label = spec["label"]
         md_lines.append(f"\n## {label}\n")
-        md_lines.append("| 取值 | 补全 MAE | 补全 RMSE | 预测 MAE | 预测 RMSE |")
-        md_lines.append("|------|---------|----------|---------|----------|")
+        md_lines.append("| 取值 | 补全 MAE | 补全 RMSE | 预测 MAE | 预测 RMSE | 预测 R² | 预测 W-HFF |")
+        md_lines.append("|------|---------|----------|---------|----------|---------|-----------|")
 
         rows = []
         for value in spec["values"]:
             env = build_env(param_key, value, args.dataset, gain)
             res = load_results(env)
-            c_mae = c_rmse = p_mae = p_rmse = None
+            c_mae = c_rmse = p_mae = p_rmse = p_r2 = p_whff = None
             if res is not None:
-                # [FIX P1-3] 优先取物理单位(m/s)，与论文表 13 统一量纲
+                # [FIX P1-3 & Part3] 优先取物理单位(m/s)，并补全导出 R² 与 W-HFF
                 c_mae = res.get("completion_mae_phys", res.get("completion_mae"))
                 c_rmse = res.get("completion_rmse_phys", res.get("completion_rmse"))
                 step_key = f"step{pred_step}"
                 if step_key in res:
                     p_mae = res[step_key].get("mae_phys", res[step_key]["mae"])
                     p_rmse = res[step_key].get("rmse_phys", res[step_key]["rmse"])
-            rows.append((value, c_mae, c_rmse, p_mae, p_rmse))
-            csv_rows.append([label, value, c_mae, c_rmse, p_mae, p_rmse])
+                    p_r2 = res[step_key].get("r2")
+                    p_whff = res[step_key].get("whff_phys", res[step_key].get("whff"))
+            rows.append((value, c_mae, c_rmse, p_mae, p_rmse, p_r2, p_whff))
+            csv_rows.append([label, value, c_mae, c_rmse, p_mae, p_rmse, p_r2, p_whff])
             md_lines.append(
-                f"| {value} | {fmt(c_mae)} | {fmt(c_rmse)} | {fmt(p_mae)} | {fmt(p_rmse)} |"
+                f"| {value} | {fmt(c_mae)} | {fmt(c_rmse)} | {fmt(p_mae)} | "
+                f"{fmt(p_rmse)} | {fmt(p_r2)} | {fmt(p_whff)} |"
             )
 
         best_pred = min(
@@ -190,10 +198,11 @@ def main():
 
     out_path = ROOT / args.out
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(out_path, "w", encoding="utf-8", newline="") as f:
+    with open(out_path, "w", encoding="utf-8-sig", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(["参数", "取值", "补全MAE", "补全RMSE",
-                         f"预测MAE(step{pred_step})", f"预测RMSE(step{pred_step})"])
+                         f"预测MAE(step{pred_step})", f"预测RMSE(step{pred_step})",
+                         f"预测R2(step{pred_step})", f"预测W-HFF(step{pred_step})"])
         writer.writerows(csv_rows)
     print(f"\n已写入 CSV：{out_path}")
 
