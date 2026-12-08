@@ -75,7 +75,10 @@ VARIANTS = {
 BASE_ENV = {
     "PYTHONUTF8": "1",
     "PYTHONIOENCODING": "utf-8",
+    "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
     "PWGAIN_PRED_INPUT": "fill",
+    "PWGAIN_LAMBDA_PRED": "0.1",
+    "PWGAIN_JOINT_RECON_WEIGHT": "10.0",
     "PWGAIN_JOINT_WAVE": "0.1",
     "PWGAIN_JOINT_WAVE_HF": "1",
     "PWGAIN_CUE": "1",
@@ -93,17 +96,26 @@ CLEAN_ENV = (
     "PWGAIN_NAFBLOCK", "PWGAIN_AXIAL",
     "PWGAIN_EXP_TAG", "PWGAIN_GAIN_PRETRAIN", "PWGAIN_DATASET", "PWGAIN_JOINT_CKPT",
     "PWGAIN_JOINT_WAVE", "PWGAIN_JOINT_WAVE_HF", "PWGAIN_PRED_INPUT",
+    "PWGAIN_LAMBDA_PRED", "PWGAIN_JOINT_RECON_WEIGHT",
+    "PWGAIN_INPUT_STEPS", "PWGAIN_BATCH_SIZE",
     "ERA5_SMOKE", "ERA5_OUTPUT_DIR", "ERA5_COMPARE_OUTPUT_DIR",
 )
 
 
-def build_env(variant, dataset, gain_pretrain=None):
+def build_env(variant, dataset, gain_pretrain=None,
+              lambda_pred=0.1, recon_weight=10.0, wave_weight=0.1):
     env = os.environ.copy()
     for key in CLEAN_ENV:
         env.pop(key, None)
     env.update(BASE_ENV)
+    env["PWGAIN_LAMBDA_PRED"] = f"{float(lambda_pred):g}"
+    env["PWGAIN_JOINT_RECON_WEIGHT"] = f"{float(recon_weight):g}"
+    env["PWGAIN_JOINT_WAVE"] = f"{float(wave_weight):g}"
     if dataset == "25d":
         env["PWGAIN_DATASET"] = "25d"
+        # [UNIFY Tin=12] NCRW 全项目统一固定 Tin=12, batch_size=2（ERA5 保持自有 Tin=6）
+        env["PWGAIN_INPUT_STEPS"] = "12"
+        env["PWGAIN_BATCH_SIZE"] = "2"
     env["PWGAIN_EXP_TAG"] = VARIANTS[variant]["tag"]
     env.update(VARIANTS[variant]["env"])
     if gain_pretrain:
@@ -125,11 +137,20 @@ def pretrain_dir(dataset, tag):
     )
 
 
-def joint_dir(dataset, tag, chain, use_wave):
+def joint_dir(dataset, tag, chain, use_wave,
+              lambda_pred=0.1, recon_weight=10.0, wave_weight=0.1):
     dataset_tag = "ERA5" if dataset == "era5" else "25d"
-    name = f"joint_pred_Tin{36 if dataset == '25d' else 6}_Tout{36 if dataset == '25d' else 6}_lp0.1_{chain}_{dataset_tag}_{tag}_vfill"
-    if use_wave:
-        name += "_wv0.1_hf"
+    tin = 12 if dataset == "25d" else 6
+    tout = 36 if dataset == "25d" else 6
+    lp = float(lambda_pred)
+    rw = float(recon_weight)
+    wv = float(wave_weight)
+    name = f"joint_pred_Tin{tin}_Tout{tout}_lp{lp}_{chain}_{dataset_tag}_{tag}"
+    if rw != 10.0:
+        name += f"_rw{rw:g}"
+    name += "_vfill"
+    if use_wave and wv > 0:
+        name += f"_wv{wv:g}_hf"
     return ROOT / ("ERA5_grid_experiment/outputs_single_v" if dataset == "era5" else "outputs_single_v") / name
 
 
@@ -137,24 +158,29 @@ def full_checkpoint(dataset):
     return pretrain_dir(dataset, VARIANTS["full"]["tag"]) / "G_best.pth"
 
 
-def skipped_if_exists(stage, dataset, variant, force):
+def skipped_if_exists(stage, dataset, variant, force,
+                      lambda_pred=0.1, recon_weight=10.0, wave_weight=0.1):
     if force:
         return False
     chain = VARIANTS[variant]["chain"]
     if stage == "pretrain":
         return (pretrain_dir(dataset, VARIANTS[variant]["tag"]) / "G_best.pth").exists()
-    use_wave = VARIANTS[variant]["env"].get("PWGAIN_JOINT_WAVE", BASE_ENV["PWGAIN_JOINT_WAVE"]) != "0"
+    use_wave = (VARIANTS[variant]["env"].get("PWGAIN_JOINT_WAVE", str(wave_weight)) != "0"
+                and float(wave_weight) > 0)
     if stage == "joint":
-        out = joint_dir(dataset, VARIANTS[variant]["tag"], chain, use_wave)
+        out = joint_dir(dataset, VARIANTS[variant]["tag"], chain, use_wave,
+                        lambda_pred=lambda_pred, recon_weight=recon_weight, wave_weight=wave_weight)
         return (out / "joint_best.pth").exists() or (out / "joint_last.pth").exists()
     if stage == "eval":
-        out = joint_dir(dataset, VARIANTS[variant]["tag"], chain, use_wave)
+        out = joint_dir(dataset, VARIANTS[variant]["tag"], chain, use_wave,
+                        lambda_pred=lambda_pred, recon_weight=recon_weight, wave_weight=wave_weight)
         return (out / f"test_{chain}.npy").exists()
     return False
 
 
 def run_stage(stage, variant, dataset, oracle=False, force=False,
-              dry_run=False, reuse_ckpt=None):
+              dry_run=False, reuse_ckpt=None,
+              lambda_pred=0.1, recon_weight=10.0, wave_weight=0.1):
     spec = VARIANTS[variant]
     chain = spec["chain"]
 
@@ -171,7 +197,8 @@ def run_stage(stage, variant, dataset, oracle=False, force=False,
                 "请先运行 --stages pretrain --variants full"
             )
 
-    if skipped_if_exists(stage, dataset, variant, force):
+    if skipped_if_exists(stage, dataset, variant, force,
+                         lambda_pred=lambda_pred, recon_weight=recon_weight, wave_weight=wave_weight):
         print(f"[skip] {variant} {stage} 结果已存在（--force 可重跑）")
         return
 
@@ -190,7 +217,8 @@ def run_stage(stage, variant, dataset, oracle=False, force=False,
     log_dir = ROOT / "ablation_experiment" / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
     log_path = log_dir / f"{dataset}_{spec['tag']}_{stage}.log"
-    env = build_env(variant, dataset, gain_pretrain=gain)
+    env = build_env(variant, dataset, gain_pretrain=gain,
+                    lambda_pred=lambda_pred, recon_weight=recon_weight, wave_weight=wave_weight)
     if reuse_ckpt and stage == "eval":
         if not Path(reuse_ckpt).exists() and not dry_run:
             raise FileNotFoundError(f"指定的已训练权重不存在：{reuse_ckpt}")
@@ -199,7 +227,9 @@ def run_stage(stage, variant, dataset, oracle=False, force=False,
     print("\n" + "=" * 78)
     print(f"[ablation] {spec['label']} | stage={stage} | dataset={dataset} | chain={chain}")
     print("$ " + " ".join(cmd))
-    for key in ("PWGAIN_EXP_TAG", "PWGAIN_CUE", "PWGAIN_WAVELET", "PWGAIN_KGPM",
+    for key in ("PWGAIN_EXP_TAG", "PWGAIN_INPUT_STEPS", "PWGAIN_BATCH_SIZE",
+                "PWGAIN_LAMBDA_PRED", "PWGAIN_JOINT_RECON_WEIGHT",
+                "PWGAIN_CUE", "PWGAIN_WAVELET", "PWGAIN_KGPM",
                 "PWGAIN_JOINT_WAVE", "PWGAIN_GAIN_PRETRAIN", "PWGAIN_JOINT_CKPT"):
         val = env.get(key)
         if val and val != "1":
@@ -255,6 +285,12 @@ def main():
                         help="复用已训练的 Full 结果目录或 joint_best.pth，不重训")
     parser.add_argument("--reuse-wo-joint", default="",
                         help="复用已训练的 C 链路结果目录或 joint_best.pth，不重训")
+    parser.add_argument("--lambda-pred", type=float, default=0.1,
+                        help="联合训练预测损失权重（默认 0.1，可传 BO 最优值）")
+    parser.add_argument("--recon-weight", type=float, default=10.0,
+                        help="联合训练重建损失权重（默认 10.0，可传 BO 最优值）")
+    parser.add_argument("--wave-weight", type=float, default=0.1,
+                        help="联合训练高频小波损失权重（默认 0.1，可传 BO 最优值）")
     args = parser.parse_args()
 
     requested = [v.strip() for v in args.variants.split(",") if v.strip()]
@@ -281,7 +317,9 @@ def main():
                 print(f"[skip] {variant} 不单独预训练，复用 Full 的补全权重")
                 continue
             run_stage(stage, variant, args.dataset, oracle=args.oracle,
-                      force=args.force, dry_run=args.dry_run, reuse_ckpt=ckpt)
+                      force=args.force, dry_run=args.dry_run, reuse_ckpt=ckpt,
+                      lambda_pred=args.lambda_pred, recon_weight=args.recon_weight,
+                      wave_weight=args.wave_weight)
 
     print("\n全部指定消融阶段结束。生成汇总表：")
     print(f"  python ablation_experiment/summarize_ablation.py --dataset {args.dataset}")

@@ -12,10 +12,13 @@ ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "ablation_experiment" / "outputs"
 
 
-def load_results(dataset, variant):
+def load_results(dataset, variant, lambda_pred=0.1, recon_weight=10.0, wave_weight=0.1):
     chain = VARIANTS[variant]["chain"]
-    use_wave = VARIANTS[variant]["env"].get("PWGAIN_JOINT_WAVE", BASE_ENV["PWGAIN_JOINT_WAVE"]) != "0"
-    path = joint_dir(dataset, VARIANTS[variant]["tag"], chain, use_wave) / f"test_{chain}.npy"
+    use_wave = (VARIANTS[variant]["env"].get("PWGAIN_JOINT_WAVE", str(wave_weight)) != "0"
+                and float(wave_weight) > 0)
+    path = joint_dir(dataset, VARIANTS[variant]["tag"], chain, use_wave,
+                     lambda_pred=lambda_pred, recon_weight=recon_weight,
+                     wave_weight=wave_weight) / f"test_{chain}.npy"
     if not path.exists():
         return None
     obj = np.load(path, allow_pickle=True)
@@ -43,11 +46,19 @@ def fmt(value, digits=4):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--dataset", choices=["25d", "era5"], default="25d")
+    parser.add_argument("--lambda-pred", type=float, default=0.1)
+    parser.add_argument("--recon-weight", type=float, default=10.0)
+    parser.add_argument("--wave-weight", type=float, default=0.1)
     args = parser.parse_args()
 
     results = {}
     for variant in VARIANTS:
-        results[variant] = load_results(args.dataset, variant)
+        results[variant] = load_results(
+            args.dataset, variant,
+            lambda_pred=args.lambda_pred,
+            recon_weight=args.recon_weight,
+            wave_weight=args.wave_weight,
+        )
     if results.get("full") is None:
         raise FileNotFoundError("未找到 Full 的测试结果，无法生成消融汇总。请先完成 Full 的 eval。")
 
@@ -108,7 +119,7 @@ def main():
     md = OUT / f"ablation_{args.dataset}.md"
     with open(md, "w", encoding="utf-8") as f:
         f.write(f"# PWGAIN 消融实验（{args.dataset}）\n\n")
-        f.write("## 补全 MAE（归一化域）\n\n")
+        f.write("## 补全 MAE（物理单位 m/s）\n\n")
         f.write("| Variant | Completion MAE | Δ vs Full |\n|---|---:|---:|\n")
         for variant in VARIANTS:
             delta = None
@@ -125,7 +136,8 @@ def main():
             r = results[variant]
             vals = []
             for step in available_steps:
-                v = r.get(f"step{step}", {}).get("mae") if r else None
+                sdict = r.get(f"step{step}", {}) if r else {}
+                v = sdict.get("mae_phys", sdict.get("mae"))
                 vals.append(fmt(v))
             f.write(f"| {VARIANTS[variant]['label']} | " + " | ".join(vals) + " |\n")
 
@@ -136,7 +148,8 @@ def main():
             r = results[variant]
             vals = []
             for step in available_steps:
-                v = r.get(f"step{step}", {}).get("whff") if r else None
+                sdict = r.get(f"step{step}", {}) if r else {}
+                v = sdict.get("whff_phys", sdict.get("whff"))
                 vals.append(fmt(v))
             f.write(f"| {VARIANTS[variant]['label']} | " + " | ".join(vals) + " |\n")
 

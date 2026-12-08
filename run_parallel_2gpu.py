@@ -42,6 +42,10 @@
   #   Wave 2（等 Wave 1 两个终端都结束后，再同时跑）：
   python run_parallel_2gpu.py --gpu 0 --worker wave2_gpu0
   python run_parallel_2gpu.py --gpu 1 --worker wave2_gpu1
+  # 方式 D（推荐先 BO 寻优）：终端 1 跑预训练+BO，终端 2 同步跑基线+ERA5：
+  python run_parallel_2gpu.py --gpu 0 --worker bo_only --bo-trials 15
+  python run_parallel_2gpu.py --gpu 1 --worker wave1_gpu1
+  #   拿到 BO 最优三参后，直接传入 --lambda-pred / --recon-weight / --wave-weight 跑主实验与消融。
   #   最后汇总回填 Excel：
   python run_parallel_2gpu.py --worker collect
 
@@ -78,6 +82,7 @@ BASE_ENV = {
     "PYTHONUTF8": "1",
     "PYTHONIOENCODING": "utf-8",
     "KMP_DUPLICATE_LIB_OK": "TRUE",
+    "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
     "PWGAIN_PRED_INPUT": "fill",
     "PWGAIN_JOINT_WAVE": "0.1",
     "PWGAIN_JOINT_WAVE_HF": "1",
@@ -98,12 +103,26 @@ BASE_ENV = {
 # =============================================================================
 # 路径与环境构造
 # =============================================================================
-def ncrw_paths():
+def _joint_dir_name(tin, tout, chain, ds_tag, lp=0.1, rw=10.0, wv=0.1):
+    name = f"joint_pred_Tin{tin}_Tout{tout}_lp{float(lp)}_{chain}_{ds_tag}"
+    if float(rw) != 10.0:
+        name += f"_rw{float(rw):g}"
+    name += "_vfill"
+    if float(wv) > 0:
+        name += f"_wv{float(wv):g}_hf"
+    return name
+
+
+def ncrw_paths(args=None):
+    lp = args.lambda_pred if args is not None else 0.1
+    rw = args.recon_weight if args is not None else 10.0
+    wv = args.wave_weight if args is not None else 0.1
     pre = ROOT / "outputs_single_v" / (
         "outputs_PPNAF_AZI_34km_CIR_aztv0.02_h0.3_bot_wavelet_phy_0.1_retrain30_25d"
     )
-    joint_d = ROOT / "outputs_single_v" / "joint_pred_Tin36_Tout36_lp0.1_D_25d_vfill_wv0.1_hf"
-    joint_c = ROOT / "outputs_single_v" / "joint_pred_Tin36_Tout36_lp0.1_C_25d_vfill_wv0.1_hf"
+    # [UNIFY Tin=12] 全项目 NCRW 统一固定 Tin=12, Tout=36，并支持直接传入 BO 最优权重
+    joint_d = ROOT / "outputs_single_v" / _joint_dir_name(12, 36, "D", "25d", lp, rw, wv)
+    joint_c = ROOT / "outputs_single_v" / _joint_dir_name(12, 36, "C", "25d", lp, rw, wv)
     return pre, joint_d, joint_c
 
 
@@ -277,6 +296,18 @@ def _rt_kw(args):
     )
 
 
+def _ncrw_env(args):
+    return {
+        "PWGAIN_DATASET": "25d",
+        "PWGAIN_INPUT_STEPS": "12",
+        "PWGAIN_MULTI_STEP": "1,4,7,14,21,36",
+        "PWGAIN_BATCH_SIZE": "2",
+        "PWGAIN_LAMBDA_PRED": f"{float(args.lambda_pred):g}",
+        "PWGAIN_JOINT_RECON_WEIGHT": f"{float(args.recon_weight):g}",
+        "PWGAIN_JOINT_WAVE": f"{float(args.wave_weight):g}",
+    }
+
+
 def task_verify(args, gpu_id, quiet=False):
     data_files = [
         ROOT / "dataset" / "split_32_25d_byday" / "train.npy",
@@ -353,14 +384,14 @@ def task_complexity(args, gpu_id, quiet=False):
         "--out", str(out_csv),
     ]
     run_cmd("table5_complexity", cmd, gpu_id=gpu_id,
-            env_extra={"PWGAIN_DATASET": "25d"}, dry_run=args.dry_run,
+            env_extra=_ncrw_env(args), dry_run=args.dry_run,
             skip_if=out_csv, force=args.force, quiet_child=quiet,
             **_rt_kw(args))
 
 
 def task_ncrw_ours(args, gpu_id, quiet=False):
-    pre_dir, d_dir, c_dir = ncrw_paths()
-    env_25d = {"PWGAIN_DATASET": "25d"}
+    pre_dir, d_dir, c_dir = ncrw_paths(args)
+    env_25d = _ncrw_env(args)
     kw = dict(gpu_id=gpu_id, env_extra=env_25d, dry_run=args.dry_run,
               force=args.force, quiet_child=quiet, **_rt_kw(args))
 
@@ -379,7 +410,7 @@ def task_ncrw_ours(args, gpu_id, quiet=False):
 def task_ncrw_baselines(args, gpu_id, quiet=False):
     comp_dir = ROOT / "compare"
     out_dir = comp_dir / "outputs" / "25d"
-    env_25d = {"PWGAIN_DATASET": "25d"}
+    env_25d = _ncrw_env(args)
     rates = [0.3] if args.ncrw_rates == "30" else [0.3, 0.1, 0.5]
     smoke_comp = ["--limit", "10", "--train-limit", "20", "--epochs", "2"] if args.smoke else []
     kw = dict(gpu_id=gpu_id, cwd=comp_dir, env_extra=env_25d, dry_run=args.dry_run,
@@ -399,7 +430,7 @@ def task_ncrw_baselines(args, gpu_id, quiet=False):
 def task_ncrw_ours_eval(args, gpu_id, quiet=False):
     comp_dir = ROOT / "compare"
     out_dir = comp_dir / "outputs" / "25d"
-    env_25d = {"PWGAIN_DATASET": "25d"}
+    env_25d = _ncrw_env(args)
     rates = [0.3] if args.ncrw_rates == "30" else [0.3, 0.1, 0.5]
     smoke_ours = ["--limit", "10"] if args.smoke else []
     kw = dict(gpu_id=gpu_id, cwd=comp_dir, env_extra=env_25d, dry_run=args.dry_run,
@@ -416,11 +447,17 @@ def task_ncrw_ours_eval(args, gpu_id, quiet=False):
 
 
 def task_ncrw_ablation_part(args, gpu_id, variants_str, reuse_main=False, run_summary=False, quiet=False):
-    _, d_dir, c_dir = ncrw_paths()
+    _, d_dir, c_dir = ncrw_paths(args)
+    w_flags = [
+        "--lambda-pred", f"{float(args.lambda_pred):g}",
+        "--recon-weight", f"{float(args.recon_weight):g}",
+        "--wave-weight", f"{float(args.wave_weight):g}",
+    ]
     cmd = [
         sys.executable, str(ROOT / "ablation_experiment" / "run_ablation.py"),
         "--dataset", "25d",
         "--variants", variants_str,
+        *w_flags,
     ]
     if reuse_main:
         if has_ckpt(d_dir) or args.dry_run:
@@ -435,7 +472,8 @@ def task_ncrw_ablation_part(args, gpu_id, variants_str, reuse_main=False, run_su
             **_rt_kw(args))
     if run_summary:
         run_cmd("ncrw_ablation_sum",
-                [sys.executable, str(ROOT / "ablation_experiment" / "summarize_ablation.py"), "--dataset", "25d"],
+                [sys.executable, str(ROOT / "ablation_experiment" / "summarize_ablation.py"),
+                 "--dataset", "25d", *w_flags],
                 gpu_id=gpu_id, dry_run=args.dry_run, quiet_child=quiet,
                 **_rt_kw(args))
 
@@ -530,8 +568,25 @@ def task_era5_ablation(args, gpu_id, quiet=False):
             **_rt_kw(args))
 
 
+def task_bo_only(args, gpu_id, quiet=False):
+    """先训 25d 预训练 G_best.pth，然后直接跑 Optuna 贝叶斯优化寻优（适合 GPU 0 先寻优、GPU 1 并发跑基线）。"""
+    pre_dir, _, _ = ncrw_paths(args)
+    run_cmd("ncrw_pretrain", [sys.executable, "main.py", "train"],
+            gpu_id=gpu_id, env_extra=_ncrw_env(args), dry_run=args.dry_run,
+            skip_if=pre_dir / "G_best.pth", force=args.force,
+            quiet_child=quiet, **_rt_kw(args))
+    cmd_bo = [
+        sys.executable, str(ROOT / "sensitivity_experiment" / "run_sensitivity.py"),
+        "--dataset", "25d", "--mode", "bo",
+        "--n-trials", str(args.bo_trials),
+        "--gain-pretrain", str(pre_dir / "G_best.pth"),
+    ]
+    run_cmd("sensitivity_bo", cmd_bo, gpu_id=gpu_id, dry_run=args.dry_run,
+            quiet_child=quiet, **_rt_kw(args))
+
+
 def task_sensitivity(args, gpu_id, quiet=False):
-    pre_dir, _, _ = ncrw_paths()
+    pre_dir, _, _ = ncrw_paths(args)
     sens_py = ROOT / "sensitivity_experiment" / "run_sensitivity.py"
     sum_py = ROOT / "sensitivity_experiment" / "summarize_sensitivity.py"
 
@@ -781,6 +836,8 @@ def run_worker_plan(worker_name, args, gpu_id, quiet=False):
         task_era5_baselines(args, gpu_id, quiet=quiet)
         task_era5_ours_eval(args, gpu_id, quiet=quiet)
         task_era5_ablation(args, gpu_id, quiet=quiet)
+    elif worker_name == "bo_only":
+        task_bo_only(args, gpu_id, quiet=quiet)
     elif worker_name == "collect":
         task_collect(args)
     else:
@@ -817,7 +874,7 @@ def run_parallel_wave(wave_name, gpu0, plan0, gpu1, plan1, args):
 
 WORKERS = [
     "phase0", "wave1_gpu0", "wave1_gpu1", "wave2_gpu0", "wave2_gpu1",
-    "all_ncrw", "all_era5", "collect",
+    "all_ncrw", "all_era5", "bo_only", "collect",
 ]
 
 
@@ -837,6 +894,12 @@ def main():
                     help="基线 10%/50% 各自重训（默认复用 30% 权重与 Ours 同口径）")
     ap.add_argument("--with-bo", action="store_true", help="敏感性阶段附带 Optuna 贝叶斯优化")
     ap.add_argument("--bo-trials", type=int, default=15, help="贝叶斯优化次数（默认 15）")
+    ap.add_argument("--lambda-pred", type=float, default=0.1,
+                    help="NCRW 联合训练预测损失权重（默认 0.1；BO 寻优完成后可直接填入最优值）")
+    ap.add_argument("--recon-weight", type=float, default=10.0,
+                    help="NCRW 联合训练重建权重（默认 10.0；BO 寻优完成后可直接填入最优值）")
+    ap.add_argument("--wave-weight", type=float, default=0.1,
+                    help="NCRW 联合训练高频小波权重（默认 0.1；BO 寻优完成后可直接填入最优值）")
     ap.add_argument("--threads", type=int, default=4, help="每张卡进程分配的 OMP/MKL CPU 线程数（默认 4）")
     ap.add_argument("--num-workers", type=int, default=2,
                     help="每张卡 DataLoader 的 num_workers（默认 2，防双卡内存翻倍；Windows 自动回退 0）")

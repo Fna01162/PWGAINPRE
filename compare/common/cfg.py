@@ -91,7 +91,7 @@ DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
 # 训练超参（默认值；各深度方法见 METHOD_LR / TUNE_LR_GRID）
 EPOCHS = 100   # 基线从零训练，需要更多 epoch；配合早停（patience=5）
-BATCH_SIZE = 4
+BATCH_SIZE = 2
 LR = 2e-4
 # 非精调深度基线的推荐学习率（精调方法 SAITS/HESS 走 TUNE_LR_GRID 网格）。
 # 原则：基线在相同 25d 数据集上用各自推荐 lr + 早停，不套统一参数。
